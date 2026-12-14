@@ -1,5 +1,10 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import { AppSettings, ElectronAPI, RuntimeState } from '../shared/types';
+import {
+  AppSettings,
+  ElectronAPI,
+  ReminderEventDraft,
+  RuntimeState,
+} from '../shared/types';
 
 const api: ElectronAPI = {
   getState: () => ipcRenderer.invoke('state:get'),
@@ -12,26 +17,44 @@ const api: ElectronAPI = {
       ipcRenderer.removeListener('state:update', listener);
     };
   },
-  drinkCup: () => ipcRenderer.invoke('water:drink'),
-  undoLastCup: () => ipcRenderer.invoke('water:undo'),
-  deleteWaterLog: (id: string) => ipcRenderer.invoke('water:delete', id),
-  deleteBreakLog: (id: string) => ipcRenderer.invoke('break:delete', id),
   togglePause: () => ipcRenderer.invoke('timer:toggle-pause'),
-  resetWaterTimer: () => ipcRenderer.invoke('timer:reset-water'),
-  resetBreakTimer: () => ipcRenderer.invoke('timer:reset-break'),
-  startBreakNow: () => ipcRenderer.invoke('break:start-now'),
-  completeBreakNow: () => ipcRenderer.invoke('break:complete-now'),
-  skipBreak: () => ipcRenderer.invoke('break:skip'),
-  snoozeToast: (kind: 'water' | 'break', minutes = 5) =>
-    ipcRenderer.invoke('toast:snooze', kind, minutes),
-  dismissToast: (kind: 'water' | 'break') => ipcRenderer.invoke('toast:dismiss', kind),
-  snoozeOverlay: (minutes = 5) => ipcRenderer.invoke('overlay:snooze', minutes),
   updateSettings: (partial: Partial<AppSettings>) =>
     ipcRenderer.invoke('settings:update', partial),
-  triggerTestToast: (kind: 'water' | 'break') => ipcRenderer.invoke('test:toast', kind),
-  triggerTestOverlay: () => ipcRenderer.invoke('test:overlay'),
+
+  // Event CRUD
+  createEvent: (draft: ReminderEventDraft) => ipcRenderer.invoke('event:create', draft),
+  updateEvent: (id: string, patch: Partial<ReminderEventDraft>) =>
+    ipcRenderer.invoke('event:update', id, patch),
+  deleteEvent: (id: string) => ipcRenderer.invoke('event:delete', id),
+  toggleEventEnabled: (id: string, enabled?: boolean) =>
+    ipcRenderer.invoke('event:toggle', id, enabled),
+  reorderEvents: (orderedIds: string[]) => ipcRenderer.invoke('event:reorder', orderedIds),
+  resetBuiltInEvent: (id: string) => ipcRenderer.invoke('event:reset-builtin', id),
+
+  // Event Runtime Actions
+  checkInEvent: (eventId: string) => ipcRenderer.invoke('event:check-in', eventId),
+  undoLastEventLog: (eventId: string) => ipcRenderer.invoke('event:undo-last', eventId),
+  resetEventTimer: (eventId: string) => ipcRenderer.invoke('event:reset-timer', eventId),
+  startTimedEventNow: (eventId: string) => ipcRenderer.invoke('event:start-timed', eventId),
+  completeTimedEventNow: (eventId: string) => ipcRenderer.invoke('event:complete-timed', eventId),
+  skipTimedEvent: (eventId: string) => ipcRenderer.invoke('event:skip-timed', eventId),
+
+  // Toast & Overlay Actions
+  snoozeToast: (eventId: string, minutes?: number) =>
+    ipcRenderer.invoke('toast:snooze', eventId, minutes),
+  dismissToast: (eventId: string) => ipcRenderer.invoke('toast:dismiss', eventId),
+  snoozeOverlay: (minutes?: number) => ipcRenderer.invoke('overlay:snooze', minutes),
+
+  // Preview / Testing
+  triggerTestToast: (eventId: string) => ipcRenderer.invoke('test:event-toast', eventId),
+  triggerTestOverlay: (eventId: string) => ipcRenderer.invoke('test:event-overlay', eventId),
+
+  // Logs & Data
+  deleteEventLog: (logId: string) => ipcRenderer.invoke('log:delete', logId),
   clearAllLogs: () => ipcRenderer.invoke('logs:clear'),
   exportLogs: () => ipcRenderer.invoke('logs:export'),
+
+  // Auto-Updater
   checkForUpdates: () => ipcRenderer.invoke('update:check'),
   downloadUpdate: () => ipcRenderer.invoke('update:download'),
   installUpdateNow: () => ipcRenderer.invoke('update:install'),

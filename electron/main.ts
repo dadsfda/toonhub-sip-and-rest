@@ -5,6 +5,7 @@ import {
   globalShortcut,
   ipcMain,
   Menu,
+  MenuItemConstructorOptions,
   nativeImage,
   Notification,
   screen,
@@ -13,17 +14,30 @@ import {
 import { autoUpdater } from 'electron-updater';
 import fs from 'node:fs';
 import path from 'node:path';
+import { CHARACTERS } from '../shared/characters';
 import {
   AppSettings,
+  BUILTIN_BREAK_ID,
+  BUILTIN_WATER_ID,
+  CharacterId,
+  EventRuntimeStatus,
   OverlayState,
+  ReminderEvent,
+  ReminderEventDraft,
   RuntimeState,
   ToastPayload,
   UpdateState,
 } from '../shared/types';
-import { LocalStore } from './store';
+import {
+  ALL_WEEKDAYS,
+  computeNextDailyOccurrence,
+  normalizeHHMM,
+} from '../shared/events';
+import { formatDateKey, LocalStore } from './store';
 
 const DEV_SERVER_URL = 'http://localhost:5178';
 const isDev = process.env.VITE_DEV_SERVER === '1';
+const DAILY_GRACE_WINDOW_MS = 15 * 60 * 1000; // 15 min grace window after sleep/restart
 
 let store: LocalStore;
 let mainWindow: BrowserWindow | null = null;
@@ -33,18 +47,29 @@ let tray: Tray | null = null;
 let isQuitting = false;
 
 let paused = false;
-let waterRemainingSec = 45 * 60;
-let breakRemainingSec = 60 * 60;
+const intervalRemainingMap = new Map<string, number>();
+const snoozedUntilMap = new Map<string, number>();
 let activeToast: ToastPayload | null = null;
-let pendingWaterToast = false;
-let pendingBreakToast = false;
+const pendingToastQueue: ToastPayload[] = [];
 let celebrateUntil = 0;
+let celebrateEventId: string | null = null;
+let lastRolledCharId: CharacterId | null = null;
+
+function pickRandomCharacterId(): CharacterId {
+  const pool = CHARACTERS.filter((c) => c.id !== lastRolledCharId);
+  const chosen = pool[Math.floor(Math.random() * pool.length)] ?? CHARACTERS[0];
+  lastRolledCharId = chosen.id;
+  return chosen.id;
+}
+
 let updateState: UpdateState = {
   status: 'idle',
   currentVersion: app.getVersion(),
 };
+
 let overlayState: OverlayState = {
   active: false,
+  eventId: null,
   remainingSec: 0,
   totalSec: 5 * 60,
   strictMode: false,
@@ -62,7 +87,6 @@ function getRendererUrl(hash: string): string {
 }
 
 function createTrayIcon(): Electron.NativeImage {
-  // Crisp 32x32 droplet/signal icon SVG rendered as data URL for zero external file dependencies
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
     <defs>
       <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
@@ -80,19 +104,141 @@ function createTrayIcon(): Electron.NativeImage {
   return nativeImage.createFromDataURL(dataUrl).resize({ width: 20, height: 20 });
 }
 
+function initEventTimer(ev: ReminderEvent): void {
+  if (ev.schedule.type === 'interval') {
+    intervalRemainingMap.set(ev.id, ev.schedule.intervalMin * 60);
+  } else {
+    intervalRemainingMap.delete(ev.id);
+  }
+  snoozedUntilMap.delete(ev.id);
+}
+
+function syncAllEventTimers(): void {
+  const events = store.getEvents();
+  const validIds = new Set(events.map((e) => e.id));
+  for (const id of Array.from(intervalRemainingMap.keys())) {
+    if (!validIds.has(id)) intervalRemainingMap.delete(id);
+  }
+  for (const id of Array.from(snoozedUntilMap.keys())) {
+    if (!validIds.has(id)) snoozedUntilMap.delete(id);
+  }
+  for (const ev of events) {
+    if (ev.schedule.type === 'interval') {
+      if (!intervalRemainingMap.has(ev.id)) {
+        intervalRemainingMap.set(ev.id, ev.schedule.intervalMin * 60);
+      }
+    } else {
+      intervalRemainingMap.delete(ev.id);
+    }
+  }
+}
+
+function isEventQueuedOrActive(eventId: string): boolean {
+  if (activeToast?.eventId === eventId) return true;
+  if (overlayState.active && overlayState.eventId === eventId) return true;
+  return pendingToastQueue.some((t) => t.eventId === eventId);
+}
+
+function removeEventFromQueue(eventId: string): void {
+  for (let i = pendingToastQueue.length - 1; i >= 0; i--) {
+    if (pendingToastQueue[i].eventId === eventId) {
+      pendingToastQueue.splice(i, 1);
+    }
+  }
+}
+
+function buildEventRuntimeMap(): Record<string, EventRuntimeStatus> {
+  const now = new Date();
+  const nowMs = now.getTime();
+  const result: Record<string, EventRuntimeStatus> = {};
+
+  for (const ev of store.getEvents()) {
+    const pending = pendingToastQueue.some((t) => t.eventId === ev.id);
+    const snoozedUntil = snoozedUntilMap.get(ev.id) ?? null;
+
+    if (!ev.enabled) {
+      result[ev.id] = {
+        eventId: ev.id,
+        remainingSec: null,
+        nextTriggerAt: null,
+        nextTimeLabel: undefined,
+        snoozedUntil: null,
+        pending: false,
+      };
+      continue;
+    }
+
+    if (snoozedUntil && snoozedUntil > nowMs) {
+      const rem = Math.max(0, Math.ceil((snoozedUntil - nowMs) / 1000));
+      result[ev.id] = {
+        eventId: ev.id,
+        remainingSec: rem,
+        nextTriggerAt: snoozedUntil,
+        nextTimeLabel: '推迟中',
+        snoozedUntil,
+        pending,
+      };
+      continue;
+    }
+
+    if (ev.schedule.type === 'interval') {
+      const rem = intervalRemainingMap.get(ev.id) ?? ev.schedule.intervalMin * 60;
+      result[ev.id] = {
+        eventId: ev.id,
+        remainingSec: rem,
+        nextTriggerAt: nowMs + rem * 1000,
+        nextTimeLabel: undefined,
+        snoozedUntil: null,
+        pending,
+      };
+    } else {
+      const triggeredSet = store.getTriggeredSlotsForEvent(ev.id);
+      const next = computeNextDailyOccurrence(
+        ev.schedule.times,
+        ev.schedule.weekdays,
+        now,
+        triggeredSet
+      );
+      if (next) {
+        const rem = Math.max(0, Math.ceil((next.triggerAt - nowMs) / 1000));
+        result[ev.id] = {
+          eventId: ev.id,
+          remainingSec: rem,
+          nextTriggerAt: next.triggerAt,
+          nextTimeLabel: next.label,
+          snoozedUntil: null,
+          pending,
+        };
+      } else {
+        result[ev.id] = {
+          eventId: ev.id,
+          remainingSec: null,
+          nextTriggerAt: null,
+          nextTimeLabel: undefined,
+          snoozedUntil: null,
+          pending,
+        };
+      }
+    }
+  }
+
+  return result;
+}
+
 function getRuntimeState(): RuntimeState {
   const data = store.getData();
   return {
     paused,
-    waterRemainingSec,
-    breakRemainingSec,
+    eventRuntime: buildEventRuntimeMap(),
     activeToast,
+    pendingToastCount: pendingToastQueue.length,
     overlay: { ...overlayState },
     celebrateUntil,
+    celebrateEventId,
     update: { ...updateState },
     settings: data.settings,
-    waterLogs: data.waterLogs,
-    breakLogs: data.breakLogs,
+    events: data.events,
+    eventLogs: data.eventLogs,
   };
 }
 
@@ -108,14 +254,48 @@ function broadcastState(): void {
 
 function updateTrayMenu(): void {
   if (!tray) return;
-  const settings = store.getSettings();
-  const todayCups = store.getTodayWaterCount();
-  tray.setToolTip(
-    `TOONHUB Sip & Rest | 今日 ${todayCups}/${settings.dailyWaterGoalCups} 杯${paused ? ' (已暂停)' : ''}`
-  );
-  const menu = Menu.buildFromTemplate([
+  const events = store.getEvents();
+  const enabledEvents = events
+    .filter((e) => e.enabled)
+    .sort((a, b) => Number(b.pinned) - Number(a.pinned) || a.order - b.order);
+
+  const focused =
+    store.getEventById(store.getSettings().focusedEventId) ?? enabledEvents[0] ?? events[0];
+  let tooltipSummary = `已启用 ${enabledEvents.length} 个提醒`;
+  if (focused) {
+    const todayCnt = store.getTodayEventCount(focused.id);
+    if (focused.completion.dailyGoal > 0) {
+      tooltipSummary = `${focused.name} ${todayCnt}/${focused.completion.dailyGoal} ${focused.completion.unit}`;
+    } else {
+      tooltipSummary = `${focused.name} 今日 ${todayCnt} ${focused.completion.unit}`;
+    }
+  }
+  tray.setToolTip(`TOONHUB Sip & Rest | ${tooltipSummary}${paused ? ' (已暂停)' : ''}`);
+
+  const eventItems: MenuItemConstructorOptions[] = enabledEvents.slice(0, 5).map((ev) => {
+    const todayCnt = store.getTodayEventCount(ev.id);
+    const goalPart =
+      ev.completion.dailyGoal > 0
+        ? ` (${todayCnt}/${ev.completion.dailyGoal}${ev.completion.unit})`
+        : todayCnt > 0
+        ? ` (今日${todayCnt}${ev.completion.unit})`
+        : '';
+
+    if (ev.completion.mode === 'check_in') {
+      return {
+        label: `${ev.name}${goalPart} · ${ev.completion.actionLabel}`,
+        click: () => handleCheckInEvent(ev.id),
+      };
+    }
+    return {
+      label: `${ev.name}${goalPart} · ${ev.completion.actionLabel}`,
+      click: () => startEventOverlay(ev.id),
+    };
+  });
+
+  const template: MenuItemConstructorOptions[] = [
     {
-      label: `今日饮水：${todayCups} / ${settings.dailyWaterGoalCups} 杯`,
+      label: `TOONHUB · ${paused ? '提醒已暂停' : `运行中 (${enabledEvents.length} 项)`}`,
       enabled: false,
     },
     { type: 'separator' },
@@ -123,20 +303,10 @@ function updateTrayMenu(): void {
       label: '打开主界面',
       click: () => showMainWindow(),
     },
+    ...(eventItems.length > 0 ? [{ type: 'separator' as const }, ...eventItems] : []),
+    { type: 'separator' },
     {
-      label: '喝了一杯 (+1)',
-      click: () => {
-        handleDrinkCup();
-      },
-    },
-    {
-      label: '立即开始休息',
-      click: () => {
-        startBreakOverlay();
-      },
-    },
-    {
-      label: paused ? '恢复提醒' : '暂停全部提醒',
+      label: paused ? '恢复全部提醒' : '暂停全部提醒',
       click: () => {
         paused = !paused;
         broadcastState();
@@ -150,8 +320,9 @@ function updateTrayMenu(): void {
         app.quit();
       },
     },
-  ]);
-  tray.setContextMenu(menu);
+  ];
+
+  tray.setContextMenu(Menu.buildFromTemplate(template));
 }
 
 function showMainWindow(): void {
@@ -168,7 +339,7 @@ function showMainWindow(): void {
 
 function createMainWindow(): void {
   mainWindow = new BrowserWindow({
-    width: 1120,
+    width: 1140,
     height: 760,
     minWidth: 940,
     minHeight: 640,
@@ -207,12 +378,15 @@ function createMainWindow(): void {
   });
 }
 
-function showToastWindow(kind: 'water' | 'break'): void {
-  activeToast = { kind, triggeredAt: Date.now() };
+function showToastWindow(payload: ToastPayload): void {
+  const ev = store.getEventById(payload.eventId);
+  if (!ev) return;
+
+  activeToast = payload;
   const display = screen.getPrimaryDisplay();
   const { width: workWidth, height: workHeight, x: workX, y: workY } = display.workArea;
-  const toastW = 420;
-  const toastH = 260;
+  const toastW = 430;
+  const toastH = 264;
   const posX = workX + workWidth - toastW - 18;
   const posY = workY + workHeight - toastH - 16;
 
@@ -257,38 +431,73 @@ function showToastWindow(kind: 'water' | 'break'): void {
   }
 }
 
-function closeToastWindow(showQueued = true): void {
-  activeToast = null;
-  if (toastWindow && !toastWindow.isDestroyed()) {
-    toastWindow.hide();
+function flushToastQueue(): void {
+  if (overlayState.active || activeToast) {
+    broadcastState();
+    return;
   }
-  if (showQueued) {
-    if (pendingWaterToast) {
-      pendingWaterToast = false;
-      showToastWindow('water');
-      return;
-    }
-    if (pendingBreakToast) {
-      pendingBreakToast = false;
-      showToastWindow('break');
+  while (pendingToastQueue.length > 0) {
+    const next = pendingToastQueue.shift()!;
+    const ev = store.getEventById(next.eventId);
+    if (ev && ev.enabled) {
+      showToastWindow(next);
       return;
     }
   }
   broadcastState();
 }
 
-function startBreakOverlay(): void {
-  pendingBreakToast = false;
+function closeToastWindow(showQueued = true): void {
+  activeToast = null;
+  if (toastWindow && !toastWindow.isDestroyed()) {
+    toastWindow.hide();
+  }
+  if (showQueued) {
+    flushToastQueue();
+  } else {
+    broadcastState();
+  }
+}
+
+function enqueueOrShowToast(payload: ToastPayload): void {
+  if (overlayState.active || activeToast) {
+    if (
+      activeToast?.eventId !== payload.eventId &&
+      !pendingToastQueue.some((t) => t.eventId === payload.eventId)
+    ) {
+      pendingToastQueue.push(payload);
+    }
+    broadcastState();
+    return;
+  }
+  showToastWindow(payload);
+}
+
+function startEventOverlay(eventId: string): void {
+  const ev = store.getEventById(eventId);
+  if (!ev) return;
+
+  // If a different toast is currently displayed, put it back at the front of the queue so it isn't lost
+  if (activeToast && activeToast.eventId !== eventId) {
+    if (!pendingToastQueue.some((t) => t.eventId === activeToast!.eventId)) {
+      pendingToastQueue.unshift(activeToast);
+    }
+  }
+  removeEventFromQueue(eventId);
   closeToastWindow(false);
-  const settings = store.getSettings();
-  const totalSec = Math.max(10, settings.breakDurationMin * 60);
-  const strictMode = settings.useFullscreenOverlay && settings.strictMode;
+
+  const isTimed = ev.completion.mode === 'timed';
+  const totalSec =
+    ev.completion.mode === 'timed' ? Math.max(10, ev.completion.durationMin * 60) : 0;
+  const strictMode = isTimed && ev.presentation.style === 'overlay' && ev.presentation.strictMode;
 
   overlayState = {
     active: true,
+    eventId: ev.id,
     remainingSec: totalSec,
     totalSec,
     strictMode,
+    characterId: pickRandomCharacterId(),
   };
 
   const display = screen.getPrimaryDisplay();
@@ -342,21 +551,57 @@ function startBreakOverlay(): void {
   }
 }
 
-function endBreakOverlay(status: 'completed' | 'skipped', snoozeMinutes?: number): void {
-  const settings = store.getSettings();
-  const elapsedSec = Math.max(1, overlayState.totalSec - overlayState.remainingSec);
-
+function resetEventAfterResolution(ev: ReminderEvent, snoozeMinutes?: number): void {
   if (snoozeMinutes && snoozeMinutes > 0) {
-    breakRemainingSec = snoozeMinutes * 60;
-  } else {
-    store.addBreakLog(status, status === 'completed' ? overlayState.totalSec : elapsedSec);
-    breakRemainingSec = settings.breakIntervalMin * 60;
+    if (ev.schedule.type === 'interval') {
+      intervalRemainingMap.set(ev.id, snoozeMinutes * 60);
+      snoozedUntilMap.delete(ev.id);
+    } else {
+      snoozedUntilMap.set(ev.id, Date.now() + snoozeMinutes * 60 * 1000);
+    }
+    return;
+  }
+
+  snoozedUntilMap.delete(ev.id);
+  if (ev.schedule.type === 'interval') {
+    intervalRemainingMap.set(ev.id, ev.schedule.intervalMin * 60);
+  }
+}
+
+function endEventOverlay(status: 'completed' | 'skipped', snoozeMinutes?: number): void {
+  const eventId = overlayState.eventId;
+  const ev = eventId ? store.getEventById(eventId) : undefined;
+  const elapsedSec =
+    overlayState.totalSec > 0
+      ? Math.max(1, overlayState.totalSec - overlayState.remainingSec)
+      : undefined;
+
+  if (ev) {
+    if (snoozeMinutes && snoozeMinutes > 0) {
+      resetEventAfterResolution(ev, snoozeMinutes);
+    } else {
+      if (ev.completion.mode === 'timed') {
+        store.addEventLog(
+          ev.id,
+          status,
+          status === 'completed' ? overlayState.totalSec : elapsedSec ?? 0
+        );
+      } else if (status === 'completed') {
+        store.addEventLog(ev.id, 'completed');
+      }
+      if (status === 'completed') {
+        celebrateUntil = Date.now() + 4500;
+        celebrateEventId = ev.id;
+      }
+      resetEventAfterResolution(ev);
+    }
   }
 
   overlayState = {
     active: false,
+    eventId: null,
     remainingSec: 0,
-    totalSec: settings.breakDurationMin * 60,
+    totalSec: 5 * 60,
     strictMode: false,
   };
 
@@ -366,17 +611,54 @@ function endBreakOverlay(status: 'completed' | 'skipped', snoozeMinutes?: number
     overlayWindow.hide();
   }
 
-  broadcastState();
+  flushToastQueue();
 }
 
-function handleDrinkCup(): RuntimeState {
-  const settings = store.getSettings();
-  store.addWaterLog();
-  waterRemainingSec = settings.waterIntervalMin * 60;
-  pendingWaterToast = false;
+function dispatchEventTrigger(ev: ReminderEvent, slotKey?: string): void {
+  if (slotKey) {
+    store.markSlotTriggered(ev.id, slotKey);
+  }
+  snoozedUntilMap.delete(ev.id);
+
+  if (ev.presentation.style === 'overlay') {
+    startEventOverlay(ev.id);
+    return;
+  }
+
+  enqueueOrShowToast({
+    eventId: ev.id,
+    triggeredAt: Date.now(),
+    slotKey,
+    characterId: pickRandomCharacterId(),
+  });
+}
+
+function handleCheckInEvent(eventId: string): RuntimeState {
+  const ev = store.getEventById(eventId);
+  if (!ev) return getRuntimeState();
+
+  store.addEventLog(ev.id, 'completed');
+  resetEventAfterResolution(ev);
+  removeEventFromQueue(ev.id);
   celebrateUntil = Date.now() + 4500;
-  if (activeToast?.kind === 'water') {
-    closeToastWindow();
+  celebrateEventId = ev.id;
+
+  if (overlayState.active && overlayState.eventId === ev.id) {
+    overlayState = {
+      active: false,
+      eventId: null,
+      remainingSec: 0,
+      totalSec: 5 * 60,
+      strictMode: false,
+    };
+    if (overlayWindow && !overlayWindow.isDestroyed()) {
+      overlayWindow.setClosable(true);
+      overlayWindow.setFullScreen(false);
+      overlayWindow.hide();
+    }
+    flushToastQueue();
+  } else if (activeToast?.eventId === ev.id) {
+    closeToastWindow(true);
   } else {
     broadcastState();
   }
@@ -386,51 +668,92 @@ function handleDrinkCup(): RuntimeState {
 function startTimerLoop(): void {
   if (tickInterval) clearInterval(tickInterval);
   tickInterval = setInterval(() => {
-    const settings = store.getSettings();
+    const now = new Date();
+    const nowMs = now.getTime();
 
     if (overlayState.active) {
-      overlayState.remainingSec -= 1;
-      if (overlayState.remainingSec <= 0) {
-        endBreakOverlay('completed');
-        return;
+      if (overlayState.totalSec > 0) {
+        overlayState.remainingSec -= 1;
+        if (overlayState.remainingSec <= 0) {
+          endEventOverlay('completed');
+          return;
+        }
+        broadcastState();
       }
-      broadcastState();
       return;
     }
 
     if (paused) return;
 
     let changed = false;
+    const todayKey = formatDateKey(now);
+    const todayDow = now.getDay();
 
-    if (settings.waterEnabled && !pendingWaterToast && activeToast?.kind !== 'water') {
-      waterRemainingSec = Math.max(0, waterRemainingSec - 1);
-      changed = true;
-      if (waterRemainingSec <= 0) {
-        if (!activeToast) {
-          showToastWindow('water');
-        } else {
-          pendingWaterToast = true;
+    for (const ev of store.getEvents()) {
+      if (!ev.enabled) continue;
+      if (isEventQueuedOrActive(ev.id)) continue;
+
+      // 1. Check snooze timer first (applies to daily snoozes)
+      const snoozeTarget = snoozedUntilMap.get(ev.id);
+      if (snoozeTarget !== undefined) {
+        changed = true;
+        if (nowMs >= snoozeTarget) {
+          snoozedUntilMap.delete(ev.id);
+          dispatchEventTrigger(ev);
+          if (overlayState.active) return;
+        }
+        continue;
+      }
+
+      // 2. Interval schedule
+      if (ev.schedule.type === 'interval') {
+        const cur = intervalRemainingMap.get(ev.id) ?? ev.schedule.intervalMin * 60;
+        const next = Math.max(0, cur - 1);
+        intervalRemainingMap.set(ev.id, next);
+        changed = true;
+        if (next <= 0) {
+          dispatchEventTrigger(ev);
+          if (overlayState.active) return;
+        }
+        continue;
+      }
+
+      // 3. Daily fixed-time schedule (15-min grace window against wake-from-sleep storms)
+      const validDays = ev.schedule.weekdays.length > 0 ? ev.schedule.weekdays : ALL_WEEKDAYS;
+      if (validDays.includes(todayDow)) {
+        for (const rawTime of ev.schedule.times) {
+          const normalized = normalizeHHMM(rawTime);
+          if (!normalized) continue;
+          const slotKey = `${todayKey}@${normalized}`;
+          if (store.hasSlotTriggered(ev.id, slotKey)) continue;
+
+          const [hh, mm] = normalized.split(':').map(Number);
+          const slotTimeMs = new Date(
+            now.getFullYear(),
+            now.getMonth(),
+            now.getDate(),
+            hh,
+            mm,
+            0,
+            0
+          ).getTime();
+          const diffMs = nowMs - slotTimeMs;
+
+          if (diffMs >= 0 && diffMs <= DAILY_GRACE_WINDOW_MS) {
+            dispatchEventTrigger(ev, slotKey);
+            changed = true;
+            if (overlayState.active) return;
+            break;
+          }
         }
       }
-    }
-
-    if (settings.breakEnabled && !pendingBreakToast && activeToast?.kind !== 'break') {
-      breakRemainingSec = Math.max(0, breakRemainingSec - 1);
+      // Keep daily countdown labels updating smoothly every second
       changed = true;
-      if (breakRemainingSec <= 0) {
-        if (settings.useFullscreenOverlay) {
-          startBreakOverlay();
-          return;
-        } else if (!activeToast) {
-          showToastWindow('break');
-        } else {
-          pendingBreakToast = true;
-        }
-      }
     }
 
-    if (celebrateUntil > 0 && Date.now() > celebrateUntil) {
+    if (celebrateUntil > 0 && nowMs > celebrateUntil) {
       celebrateUntil = 0;
+      celebrateEventId = null;
       changed = true;
     }
 
@@ -453,11 +776,7 @@ function setupAutoUpdater(): void {
   autoUpdater.autoInstallOnAppQuit = true;
 
   autoUpdater.on('checking-for-update', () => {
-    updateState = {
-      ...updateState,
-      status: 'checking',
-      errorMessage: undefined,
-    };
+    updateState = { ...updateState, status: 'checking', errorMessage: undefined };
     broadcastState();
   });
 
@@ -531,7 +850,6 @@ function setupAutoUpdater(): void {
   });
 
   if (app.isPackaged) {
-    // Check 12 seconds after launch, then every 2 hours
     setTimeout(() => {
       autoUpdater.checkForUpdates().catch(() => {});
     }, 12_000);
@@ -541,28 +859,35 @@ function setupAutoUpdater(): void {
   }
 }
 
+function cleanupDisabledOrDeletedEvent(eventId: string): void {
+  intervalRemainingMap.delete(eventId);
+  snoozedUntilMap.delete(eventId);
+  removeEventFromQueue(eventId);
+
+  if (overlayState.active && overlayState.eventId === eventId) {
+    overlayState = {
+      active: false,
+      eventId: null,
+      remainingSec: 0,
+      totalSec: 5 * 60,
+      strictMode: false,
+    };
+    if (overlayWindow && !overlayWindow.isDestroyed()) {
+      overlayWindow.setClosable(true);
+      overlayWindow.setFullScreen(false);
+      overlayWindow.hide();
+    }
+  }
+
+  if (activeToast?.eventId === eventId) {
+    closeToastWindow(true);
+    return;
+  }
+  broadcastState();
+}
+
 function registerIpcHandlers(): void {
   ipcMain.handle('state:get', () => getRuntimeState());
-
-  ipcMain.handle('water:drink', () => handleDrinkCup());
-
-  ipcMain.handle('water:undo', () => {
-    store.undoLastWaterLogToday();
-    broadcastState();
-    return getRuntimeState();
-  });
-
-  ipcMain.handle('water:delete', (_e, id: string) => {
-    store.deleteWaterLog(id);
-    broadcastState();
-    return getRuntimeState();
-  });
-
-  ipcMain.handle('break:delete', (_e, id: string) => {
-    store.deleteBreakLog(id);
-    broadcastState();
-    return getRuntimeState();
-  });
 
   ipcMain.handle('timer:toggle-pause', () => {
     paused = !paused;
@@ -570,100 +895,217 @@ function registerIpcHandlers(): void {
     return getRuntimeState();
   });
 
-  ipcMain.handle('timer:reset-water', () => {
-    waterRemainingSec = store.getSettings().waterIntervalMin * 60;
-    broadcastState();
-    return getRuntimeState();
-  });
-
-  ipcMain.handle('timer:reset-break', () => {
-    breakRemainingSec = store.getSettings().breakIntervalMin * 60;
-    broadcastState();
-    return getRuntimeState();
-  });
-
-  ipcMain.handle('break:start-now', () => {
-    startBreakOverlay();
-    return getRuntimeState();
-  });
-
-  ipcMain.handle('break:complete-now', () => {
-    if (overlayState.active) {
-      endBreakOverlay('completed');
-    } else {
-      const settings = store.getSettings();
-      store.addBreakLog('completed', settings.breakDurationMin * 60);
-      breakRemainingSec = settings.breakIntervalMin * 60;
-      closeToastWindow();
-    }
-    return getRuntimeState();
-  });
-
-  ipcMain.handle('break:skip', () => {
-    if (overlayState.active) {
-      if (overlayState.strictMode) return getRuntimeState();
-      endBreakOverlay('skipped');
-    } else {
-      const settings = store.getSettings();
-      store.addBreakLog('skipped', 0);
-      breakRemainingSec = settings.breakIntervalMin * 60;
-      closeToastWindow();
-    }
-    return getRuntimeState();
-  });
-
-  ipcMain.handle('toast:snooze', (_e, kind: 'water' | 'break', minutes = 5) => {
-    if (kind === 'water') {
-      waterRemainingSec = minutes * 60;
-    } else {
-      breakRemainingSec = minutes * 60;
-    }
-    closeToastWindow();
-    return getRuntimeState();
-  });
-
-  ipcMain.handle('toast:dismiss', (_e, kind: 'water' | 'break') => {
-    const settings = store.getSettings();
-    if (kind === 'water') {
-      waterRemainingSec = settings.waterIntervalMin * 60;
-    } else {
-      store.addBreakLog('skipped', 0);
-      breakRemainingSec = settings.breakIntervalMin * 60;
-    }
-    closeToastWindow();
-    return getRuntimeState();
-  });
-
-  ipcMain.handle('overlay:snooze', (_e, minutes = 5) => {
-    if (overlayState.strictMode) return getRuntimeState();
-    endBreakOverlay('skipped', minutes);
-    return getRuntimeState();
-  });
-
   ipcMain.handle('settings:update', (_e, partial: Partial<AppSettings>) => {
     const prev = store.getSettings();
     const next = store.updateSettings(partial);
-
-    if (partial.waterIntervalMin !== undefined && partial.waterIntervalMin !== prev.waterIntervalMin) {
-      waterRemainingSec = next.waterIntervalMin * 60;
-    }
-    if (partial.breakIntervalMin !== undefined && partial.breakIntervalMin !== prev.breakIntervalMin) {
-      breakRemainingSec = next.breakIntervalMin * 60;
-    }
     if (partial.launchAtStartup !== undefined && partial.launchAtStartup !== prev.launchAtStartup) {
       applyLaunchAtStartup(next.launchAtStartup);
+    }
+    broadcastState();
+    return getRuntimeState();
+  });
+
+  // Event CRUD
+  ipcMain.handle('event:create', (_e, draft: ReminderEventDraft) => {
+    const created = store.createEvent(draft);
+    initEventTimer(created);
+    broadcastState();
+    return getRuntimeState();
+  });
+
+  ipcMain.handle('event:update', (_e, id: string, patch: Partial<ReminderEventDraft>) => {
+    const prev = store.getEventById(id);
+    const updated = store.updateEvent(id, patch);
+    if (!updated) return getRuntimeState();
+
+    if (!updated.enabled) {
+      cleanupDisabledOrDeletedEvent(updated.id);
+      return getRuntimeState();
+    }
+
+    const scheduleChanged =
+      !prev ||
+      prev.schedule.type !== updated.schedule.type ||
+      (prev.schedule.type === 'interval' &&
+        updated.schedule.type === 'interval' &&
+        prev.schedule.intervalMin !== updated.schedule.intervalMin);
+
+    if (scheduleChanged || (prev && !prev.enabled && updated.enabled)) {
+      initEventTimer(updated);
     }
 
     broadcastState();
     return getRuntimeState();
   });
 
-  ipcMain.handle('test:toast', (_e, kind: 'water' | 'break') => {
-    showToastWindow(kind);
+  ipcMain.handle('event:delete', (_e, id: string) => {
+    if (store.deleteEvent(id)) {
+      cleanupDisabledOrDeletedEvent(id);
+    }
+    return getRuntimeState();
   });
 
-  ipcMain.handle('test:overlay', () => {
-    startBreakOverlay();
+  ipcMain.handle('event:toggle', (_e, id: string, enabled?: boolean) => {
+    const prev = store.getEventById(id);
+    if (!prev) return getRuntimeState();
+    const targetEnabled = enabled !== undefined ? enabled : !prev.enabled;
+    const updated = store.updateEvent(id, { enabled: targetEnabled });
+    if (!updated) return getRuntimeState();
+
+    if (!updated.enabled) {
+      cleanupDisabledOrDeletedEvent(updated.id);
+      return getRuntimeState();
+    }
+    initEventTimer(updated);
+    broadcastState();
+    return getRuntimeState();
+  });
+
+  ipcMain.handle('event:reorder', (_e, orderedIds: string[]) => {
+    store.reorderEvents(orderedIds);
+    broadcastState();
+    return getRuntimeState();
+  });
+
+  ipcMain.handle('event:reset-builtin', (_e, id: string) => {
+    const reset = store.resetBuiltInEvent(id);
+    if (reset) {
+      initEventTimer(reset);
+      broadcastState();
+    }
+    return getRuntimeState();
+  });
+
+  // Event Runtime Actions
+  ipcMain.handle('event:check-in', (_e, eventId: string) => handleCheckInEvent(eventId));
+
+  ipcMain.handle('event:undo-last', (_e, eventId: string) => {
+    store.undoLastEventLogToday(eventId);
+    broadcastState();
+    return getRuntimeState();
+  });
+
+  ipcMain.handle('event:reset-timer', (_e, eventId: string) => {
+    const ev = store.getEventById(eventId);
+    if (ev) {
+      initEventTimer(ev);
+      broadcastState();
+    }
+    return getRuntimeState();
+  });
+
+  ipcMain.handle('event:start-timed', (_e, eventId: string) => {
+    startEventOverlay(eventId);
+    return getRuntimeState();
+  });
+
+  ipcMain.handle('event:complete-timed', (_e, eventId: string) => {
+    if (overlayState.active && overlayState.eventId === eventId) {
+      endEventOverlay('completed');
+      return getRuntimeState();
+    }
+    const ev = store.getEventById(eventId);
+    if (ev) {
+      const durationSec = ev.completion.mode === 'timed' ? ev.completion.durationMin * 60 : undefined;
+      store.addEventLog(ev.id, 'completed', durationSec);
+      resetEventAfterResolution(ev);
+      removeEventFromQueue(ev.id);
+      celebrateUntil = Date.now() + 4500;
+      celebrateEventId = ev.id;
+      if (activeToast?.eventId === ev.id) {
+        closeToastWindow(true);
+      } else {
+        broadcastState();
+      }
+    }
+    return getRuntimeState();
+  });
+
+  ipcMain.handle('event:skip-timed', (_e, eventId: string) => {
+    if (overlayState.active && overlayState.eventId === eventId) {
+      if (overlayState.strictMode) return getRuntimeState();
+      endEventOverlay('skipped');
+      return getRuntimeState();
+    }
+    const ev = store.getEventById(eventId);
+    if (ev) {
+      if (ev.completion.mode === 'timed') {
+        store.addEventLog(ev.id, 'skipped', 0);
+      }
+      resetEventAfterResolution(ev);
+      removeEventFromQueue(ev.id);
+      if (activeToast?.eventId === ev.id) {
+        closeToastWindow(true);
+      } else {
+        broadcastState();
+      }
+    }
+    return getRuntimeState();
+  });
+
+  // Toast & Overlay Actions
+  ipcMain.handle('toast:snooze', (_e, eventId: string, minutes?: number) => {
+    const ev = store.getEventById(eventId);
+    if (ev) {
+      const snoozeMin = minutes ?? ev.presentation.snoozeMinutes ?? 5;
+      resetEventAfterResolution(ev, snoozeMin);
+    }
+    if (activeToast?.eventId === eventId) {
+      closeToastWindow(true);
+    } else {
+      broadcastState();
+    }
+    return getRuntimeState();
+  });
+
+  ipcMain.handle('toast:dismiss', (_e, eventId: string) => {
+    const ev = store.getEventById(eventId);
+    if (ev) {
+      if (ev.completion.mode === 'timed') {
+        store.addEventLog(ev.id, 'skipped', 0);
+      }
+      resetEventAfterResolution(ev);
+    }
+    if (activeToast?.eventId === eventId) {
+      closeToastWindow(true);
+    } else {
+      broadcastState();
+    }
+    return getRuntimeState();
+  });
+
+  ipcMain.handle('overlay:snooze', (_e, minutes?: number) => {
+    if (overlayState.strictMode) return getRuntimeState();
+    const ev = overlayState.eventId ? store.getEventById(overlayState.eventId) : undefined;
+    const snoozeMin = minutes ?? ev?.presentation.snoozeMinutes ?? 5;
+    endEventOverlay('skipped', snoozeMin);
+    return getRuntimeState();
+  });
+
+  // Preview / Testing
+  ipcMain.handle('test:event-toast', (_e, eventId: string) => {
+    const ev = store.getEventById(eventId);
+    if (ev) {
+      showToastWindow({
+        eventId: ev.id,
+        triggeredAt: Date.now(),
+        characterId: pickRandomCharacterId(),
+      });
+    }
+  });
+
+  ipcMain.handle('test:event-overlay', (_e, eventId: string) => {
+    const ev = store.getEventById(eventId);
+    if (ev) {
+      startEventOverlay(ev.id);
+    }
+  });
+
+  // Logs & Data
+  ipcMain.handle('log:delete', (_e, logId: string) => {
+    store.deleteEventLog(logId);
+    broadcastState();
+    return getRuntimeState();
   });
 
   ipcMain.handle('logs:clear', () => {
@@ -685,6 +1127,7 @@ function registerIpcHandlers(): void {
     return { canceled: false, filePath: res.filePath };
   });
 
+  // Auto-Updater
   ipcMain.handle('update:check', async () => {
     if (!app.isPackaged) {
       updateState = {
@@ -712,11 +1155,7 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('update:download', async () => {
     if (!app.isPackaged) return getRuntimeState();
-    updateState = {
-      ...updateState,
-      status: 'downloading',
-      progressPercent: 0,
-    };
+    updateState = { ...updateState, status: 'downloading', progressPercent: 0 };
     broadcastState();
     autoUpdater.downloadUpdate().catch((err) => {
       updateState = {
@@ -742,11 +1181,19 @@ if (!gotTheLock) {
 } else {
   app.on('second-instance', (_event, argv) => {
     if (argv.includes('--test-water')) {
-      showToastWindow('water');
+      showToastWindow({
+        eventId: BUILTIN_WATER_ID,
+        triggeredAt: Date.now(),
+        characterId: pickRandomCharacterId(),
+      });
       return;
     }
     if (argv.includes('--test-break')) {
-      showToastWindow('break');
+      showToastWindow({
+        eventId: BUILTIN_BREAK_ID,
+        triggeredAt: Date.now(),
+        characterId: pickRandomCharacterId(),
+      });
       return;
     }
     showMainWindow();
@@ -754,9 +1201,7 @@ if (!gotTheLock) {
 
   app.whenReady().then(() => {
     store = new LocalStore();
-    const settings = store.getSettings();
-    waterRemainingSec = settings.waterIntervalMin * 60;
-    breakRemainingSec = settings.breakIntervalMin * 60;
+    syncAllEventTimers();
 
     tray = new Tray(createTrayIcon());
     tray.on('double-click', () => showMainWindow());
@@ -769,16 +1214,32 @@ if (!gotTheLock) {
     startTimerLoop();
 
     if (process.argv.includes('--test-water')) {
-      setTimeout(() => showToastWindow('water'), 1200);
+      setTimeout(
+        () =>
+          showToastWindow({
+            eventId: BUILTIN_WATER_ID,
+            triggeredAt: Date.now(),
+            characterId: pickRandomCharacterId(),
+          }),
+        1200
+      );
     } else if (process.argv.includes('--test-break')) {
-      setTimeout(() => showToastWindow('break'), 1200);
+      setTimeout(
+        () =>
+          showToastWindow({
+            eventId: BUILTIN_BREAK_ID,
+            triggeredAt: Date.now(),
+            characterId: pickRandomCharacterId(),
+          }),
+        1200
+      );
     }
 
     // Emergency escape shortcut for strict fullscreen overlay
     globalShortcut.register('CommandOrControl+Shift+Alt+E', () => {
       if (overlayState.active) {
         overlayState.strictMode = false;
-        endBreakOverlay('skipped');
+        endEventOverlay('skipped');
       }
     });
   });

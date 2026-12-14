@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowDownToLine, BarChart3, Home, RefreshCw, Settings } from 'lucide-react';
+import { ArrowDownToLine, BarChart3, Bell, Home, RefreshCw, Settings } from 'lucide-react';
+import { createDefaultBuiltInEvents } from '../shared/events';
 import { DEFAULT_SETTINGS, RuntimeState } from '../shared/types';
 import { resolveActiveHero } from './utils/stats';
 import { HeroHome } from './components/HeroHome';
+import { EventsView } from './components/EventsView';
 import { DashboardView } from './components/DashboardView';
 import { SettingsView } from './components/SettingsView';
 import { ToastView } from './components/ToastView';
@@ -10,26 +12,28 @@ import { OverlayView } from './components/OverlayView';
 
 const INITIAL_STATE: RuntimeState = {
   paused: false,
-  waterRemainingSec: DEFAULT_SETTINGS.waterIntervalMin * 60,
-  breakRemainingSec: DEFAULT_SETTINGS.breakIntervalMin * 60,
+  eventRuntime: {},
   activeToast: null,
+  pendingToastCount: 0,
   overlay: {
     active: false,
+    eventId: null,
     remainingSec: 0,
-    totalSec: DEFAULT_SETTINGS.breakDurationMin * 60,
+    totalSec: 5 * 60,
     strictMode: false,
   },
   celebrateUntil: 0,
+  celebrateEventId: null,
   update: {
     status: 'idle',
     currentVersion: '1.0.0',
   },
   settings: DEFAULT_SETTINGS,
-  waterLogs: [],
-  breakLogs: [],
+  events: createDefaultBuiltInEvents(),
+  eventLogs: [],
 };
 
-type TabId = 'home' | 'dashboard' | 'settings';
+type TabId = 'home' | 'events' | 'dashboard' | 'settings';
 
 export const App: React.FC = () => {
   const [state, setState] = useState<RuntimeState>(INITIAL_STATE);
@@ -91,6 +95,17 @@ export const App: React.FC = () => {
           >
             <Home className="w-3.5 h-3.5" />
             <span>今日陪伴</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('events')}
+            className={`px-3.5 py-1 rounded-full text-xs font-bold flex items-center gap-1.5 transition ${
+              activeTab === 'events'
+                ? 'bg-white text-slate-900 shadow-sm'
+                : 'text-white/85 hover:text-white'
+            }`}
+          >
+            <Bell className="w-3.5 h-3.5" />
+            <span>提醒事件</span>
           </button>
           <button
             onClick={() => setActiveTab('dashboard')}
@@ -170,9 +185,14 @@ export const App: React.FC = () => {
       )}
 
       {/* Main Content Area */}
-      {activeTab === 'home' && <HeroHome state={state} hero={hero} />}
+      {activeTab === 'home' && (
+        <HeroHome state={state} hero={hero} onOpenEvents={() => setActiveTab('events')} />
+      )}
+      {activeTab === 'events' && <EventsView state={state} hero={hero} />}
       {activeTab === 'dashboard' && <DashboardView state={state} hero={hero} />}
-      {activeTab === 'settings' && <SettingsView state={state} hero={hero} />}
+      {activeTab === 'settings' && (
+        <SettingsView state={state} hero={hero} onOpenEvents={() => setActiveTab('events')} />
+      )}
     </div>
   );
 };
