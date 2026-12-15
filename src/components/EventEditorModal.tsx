@@ -35,6 +35,20 @@ interface EventEditorModalProps {
   onSave: (draft: ReminderEventDraft) => Promise<void>;
 }
 
+function clampInt(raw: string, min: number, max: number, fallback: number): number {
+  const trimmed = raw.trim();
+  if (trimmed === '') return fallback;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(parsed)));
+}
+
+function blockInvalidIntegerKeys(e: React.KeyboardEvent<HTMLInputElement>): void {
+  if (['e', 'E', '+', '-', '.'].includes(e.key)) {
+    e.preventDefault();
+  }
+}
+
 export const EventEditorModal: React.FC<EventEditorModalProps> = ({
   mode,
   initialDraft,
@@ -49,8 +63,8 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
   const [scheduleType, setScheduleType] = useState<'interval' | 'daily'>(
     initialDraft.schedule.type
   );
-  const [intervalMin, setIntervalMin] = useState(
-    initialDraft.schedule.type === 'interval' ? initialDraft.schedule.intervalMin : 45
+  const [intervalMinInput, setIntervalMinInput] = useState(
+    String(initialDraft.schedule.type === 'interval' ? initialDraft.schedule.intervalMin : 45)
   );
   const [dailyTimes, setDailyTimes] = useState<string[]>(
     initialDraft.schedule.type === 'daily' && initialDraft.schedule.times.length > 0
@@ -67,9 +81,9 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
   const [completionMode, setCompletionMode] = useState<'check_in' | 'timed'>(
     initialDraft.completion.mode
   );
-  const [dailyGoal, setDailyGoal] = useState(initialDraft.completion.dailyGoal);
-  const [durationMin, setDurationMin] = useState(
-    initialDraft.completion.mode === 'timed' ? initialDraft.completion.durationMin : 5
+  const [dailyGoalInput, setDailyGoalInput] = useState(String(initialDraft.completion.dailyGoal));
+  const [durationMinInput, setDurationMinInput] = useState(
+    String(initialDraft.completion.mode === 'timed' ? initialDraft.completion.durationMin : 5)
   );
   const [unit, setUnit] = useState(initialDraft.completion.unit);
   const [actionLabel, setActionLabel] = useState(initialDraft.completion.actionLabel);
@@ -78,7 +92,9 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
     initialDraft.presentation.style
   );
   const [strictMode, setStrictMode] = useState(initialDraft.presentation.strictMode);
-  const [snoozeMinutes, setSnoozeMinutes] = useState(initialDraft.presentation.snoozeMinutes || 5);
+  const [snoozeMinutesInput, setSnoozeMinutesInput] = useState(
+    String(initialDraft.presentation.snoozeMinutes || 5)
+  );
 
   const [icon, setIcon] = useState<EventIconId>(initialDraft.visual.icon);
   const [characterId, setCharacterId] = useState<CharacterId | 'auto'>(
@@ -87,6 +103,12 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
   const [promptText, setPromptText] = useState(initialDraft.visual.promptText);
   const [subText, setSubText] = useState(initialDraft.visual.subText ?? '');
   const [saving, setSaving] = useState(false);
+
+  const dailyGoalMax = completionMode === 'timed' ? 30 : 50;
+  const intervalMin = clampInt(intervalMinInput, 5, 240, 45);
+  const durationMin = clampInt(durationMinInput, 1, 60, 5);
+  const dailyGoal = clampInt(dailyGoalInput, 0, dailyGoalMax, 0);
+  const snoozeMinutes = clampInt(snoozeMinutesInput, 1, 60, 5);
 
   const previewEvent: ReminderEvent = {
     id: editingEvent?.id ?? 'preview',
@@ -347,12 +369,14 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
                 <div className="mt-1.5 flex items-center gap-2">
                   <input
                     type="number"
+                    inputMode="numeric"
+                    step={1}
                     min={5}
                     max={240}
-                    value={intervalMin}
-                    onChange={(e) =>
-                      setIntervalMin(Math.max(5, Math.min(240, Number(e.target.value) || 45)))
-                    }
+                    value={intervalMinInput}
+                    onKeyDown={blockInvalidIntegerKeys}
+                    onChange={(e) => setIntervalMinInput(e.target.value)}
+                    onBlur={() => setIntervalMinInput(String(clampInt(intervalMinInput, 5, 240, 45)))}
                     className="w-28 rounded-xl bg-white/10 border border-white/20 px-3 py-2 text-sm font-bold text-white focus:outline-none focus:border-white"
                   />
                   <span className="text-xs text-white/75">分钟（5 ~ 240）</span>
@@ -472,7 +496,10 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setCompletionMode('timed')}
+                  onClick={() => {
+                    setCompletionMode('timed');
+                    setDailyGoalInput((prev) => String(clampInt(prev, 0, 30, 0)));
+                  }}
                   className={`px-3 py-1 rounded-lg transition ${
                     completionMode === 'timed' ? 'bg-white text-slate-900' : 'text-white/75'
                   }`}
@@ -488,11 +515,15 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
                   <span className="text-xs font-semibold text-white/80">单次时长（分）</span>
                   <input
                     type="number"
+                    inputMode="numeric"
+                    step={1}
                     min={1}
                     max={60}
-                    value={durationMin}
-                    onChange={(e) =>
-                      setDurationMin(Math.max(1, Math.min(60, Number(e.target.value) || 5)))
+                    value={durationMinInput}
+                    onKeyDown={blockInvalidIntegerKeys}
+                    onChange={(e) => setDurationMinInput(e.target.value)}
+                    onBlur={() =>
+                      setDurationMinInput(String(clampInt(durationMinInput, 1, 60, 5)))
                     }
                     className="mt-1.5 w-full rounded-xl bg-white/10 border border-white/20 px-3 py-2 text-sm font-bold text-white focus:outline-none focus:border-white"
                   />
@@ -503,11 +534,15 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
                 <span className="text-xs font-semibold text-white/80">每日目标（0=不设）</span>
                 <input
                   type="number"
+                  inputMode="numeric"
+                  step={1}
                   min={0}
-                  max={50}
-                  value={dailyGoal}
-                  onChange={(e) =>
-                    setDailyGoal(Math.max(0, Math.min(50, Number(e.target.value) || 0)))
+                  max={dailyGoalMax}
+                  value={dailyGoalInput}
+                  onKeyDown={blockInvalidIntegerKeys}
+                  onChange={(e) => setDailyGoalInput(e.target.value)}
+                  onBlur={() =>
+                    setDailyGoalInput(String(clampInt(dailyGoalInput, 0, dailyGoalMax, 0)))
                   }
                   className="mt-1.5 w-full rounded-xl bg-white/10 border border-white/20 px-3 py-2 text-sm font-bold text-white focus:outline-none focus:border-white"
                 />
@@ -529,11 +564,15 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
                 <span className="text-xs font-semibold text-white/80">默认推迟（分）</span>
                 <input
                   type="number"
+                  inputMode="numeric"
+                  step={1}
                   min={1}
                   max={60}
-                  value={snoozeMinutes}
-                  onChange={(e) =>
-                    setSnoozeMinutes(Math.max(1, Math.min(60, Number(e.target.value) || 5)))
+                  value={snoozeMinutesInput}
+                  onKeyDown={blockInvalidIntegerKeys}
+                  onChange={(e) => setSnoozeMinutesInput(e.target.value)}
+                  onBlur={() =>
+                    setSnoozeMinutesInput(String(clampInt(snoozeMinutesInput, 1, 60, 5)))
                   }
                   className="mt-1.5 w-full rounded-xl bg-white/10 border border-white/20 px-3 py-2 text-sm font-bold text-white focus:outline-none focus:border-white"
                 />

@@ -86,22 +86,12 @@ function getRendererUrl(hash: string): string {
   return `file://${indexPath.replace(/\\/g, '/')}#${hash}`;
 }
 
+// Pre-rendered 32x32 PNG of the droplet tray icon (Electron nativeImage does not support SVG data URLs)
+const TRAY_ICON_PNG_DATA_URL =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAAXNSR0IArs4c6QAABFhJREFUWEe1V/1rW1UYfs65rV/VdtTVxc7UjRZcxj60la6jaqsyZdAllLLBUGQg+g/shzpREUREpOBk4th0WhNX1iyGSEVkuibOSp123eq6Urclju4j+2CrobW63HuO3JvcNvfmfpz4cX+55NyT8z7nfZ/n/SCweF6JZfyEyZsJ5FbKuVfiShnlCigYtDfPv9XfbGFdAgNhCtS3uk8CkwlTpiiUIYmT8NZtT3xhNkcKF16KTjdRih6Js7YiQ+qBnIHkDi4GYgZmvT/BibJ9y7aOEd3uPIAdsVk/RTZCmFL2LwzkgJkAGoEzmYJ3BZ4PaN7QAKg3lygZpjauVg+wDUHBzbUQ5G/utF/iTAZXWjpe2DKiAXg5Nh2nTGkTPUDngOapAg4YuGECZhHSxMYXt7YTjXBcjv1PMbcOSd5T5WAB8mr0epBCedYKgPlGZhJW3lEGwhnmZucMpNT2IUdal3ND5LXolaQEvlyTjc5y9Y8okJsNBzo2+ABwHPr6hCNH7NWjpMjrn1/O/hOdr2v0YpWvVlPTxKkpHP9pcj4/iHJJJSN5I3KR67IR1fky7yI8+dgDhpwyNHgcl86lBWRoTGTkzYNT8wDcYq5+v0UCOjc9iDsrbjUA+GNmDt9EE2DZm8ZM6SJT8tbBc7wUnTc31mGlb6lVBsfZ8STGfxwzhMKN3OTtcJI76rdA59VVtyGwqdHSuL6YiBzC7I1pS/ZbhZi803+Gi6beR1oaUN/gcQRw/tcUxr87asyINirSyNpzYFKIhJUV5ejsXOdoXP94pC+GvzIZrWi5pWby7oEJxxDoB6xdU4fVa5cJAUiNjOG3n0eLi5KpXKuhJzv7Ti54wGKDXlSeee5xIeP6pvjufULlm+zqG3OV4eLqCjzd0VwSgGPhKOauXTWmaIuQkPf3j7qScIXvPjzUvKIkAKnvf0B6LJ+inUi4e//IPAfsSFPfUIum1lUlATg7OIhrE6e0cu2kMrIndNQ2BHp+qKq8HU91tZcE4MRnIdy8cd29SH0YGhaS4aMb1+Nuz2IhEJkLFzAZjYjJcF9wqMgDVvW8tm4JHt6wXgjA6S8HkEmetpahqWUjvcEjWcqZfdtd0Cesbm2E11fvCOLKyV9wPv6tWyOSa9vVcvxpbzxJwbSGpLDXs8tgnuVLcf+alahaUmMAMpNOIz16DL+fmSyeH/INjqHh4QoIWIqEegeDkktLZlVE7qquwqJ77wHhHDOXLuLPq5eFYm66aIj0fXLYT3k2JjJwiOR2UU/mJice0Nry8MdfxSlX2ooGCpEJyEXnhfOByZMJT/d77RqA/r0DTeVUGRYlo2j5tuuKVfJJPNtSs+OD3GCiPrGPYn6JyxHCc6OZgYROqVRgEjIMMlyRJbCumu5dC6OZDmJgb3+TxJUemh9O/+uYU7BEGctuV2+u2zRMx/ri4T1BP2dss6SO54x5KXJ5wjx+27VyBV22TLgyJYENUc7Cnu6dReP535eE9SY8Sp4tAAAAAElFTkSuQmCC';
+
 function createTrayIcon(): Electron.NativeImage {
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
-    <defs>
-      <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-        <stop offset="0%" stop-color="#6EB5FF"/>
-        <stop offset="100%" stop-color="#F4845F"/>
-      </linearGradient>
-    </defs>
-    <rect width="32" height="32" rx="9" fill="url(#g)"/>
-    <path d="M16 6.5C16 6.5 9.5 14.3 9.5 18.8C9.5 22.5 12.4 25.5 16 25.5C19.6 25.5 22.5 22.5 22.5 18.8C22.5 14.3 16 6.5 16 6.5Z" fill="#FFFFFF"/>
-    <circle cx="13.8" cy="18.2" r="1.4" fill="#2A2A2A"/>
-    <circle cx="18.2" cy="18.2" r="1.4" fill="#2A2A2A"/>
-    <path d="M14.2 21.1C15.1 22 16.9 22 17.8 21.1" stroke="#2A2A2A" stroke-width="1.3" stroke-linecap="round" fill="none"/>
-  </svg>`;
-  const dataUrl = `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`;
-  return nativeImage.createFromDataURL(dataUrl).resize({ width: 20, height: 20 });
+  return nativeImage.createFromDataURL(TRAY_ICON_PNG_DATA_URL);
 }
 
 function initEventTimer(ev: ReminderEvent): void {
