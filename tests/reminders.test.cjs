@@ -1,0 +1,1000 @@
+// Run after npm run build. Exercise the bundled main process with a virtual clock,
+// in-memory disk and stub windows. No running Electron instance is contacted.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const path = require('node:path');
+const bundle = fs.readFileSync(path.join(__dirname, '../dist-electron/main.cjs'), 'utf8');
+const water = 'builtin-water';
+const rest = 'builtin-break';
+
+function session(options = {}) {
+  let tick, disk, escape, failWrite = false;
+  let now = options.now ?? new Date(2026, 11, 21, 9, 0).getTime();
+  const { EventEmitter } = require('node:events');
+  const powerMonitor = new EventEmitter();
+  const screen = new EventEmitter();
+  const primary = { id: 1, bounds: {}, workArea: { x: 0, y: 0, width: 1920, height: 1040 } };
+  const view = { menuBuilds: 0, messages: 0, overlayShows: 0, primary, cursor: primary, displays: [primary], visible: false, reveals: 0 };
+  screen.getPrimaryDisplay = () => primary;
+  screen.getAllDisplays = () => view.displays;
+  screen.getCursorScreenPoint = () => ({ x: 5, y: 6 });
+  screen.getDisplayNearestPoint = () => view.cursor;
+  const input = { seconds: 0, reads: 0 };
+  powerMonitor.getSystemIdleTime = () => {
+    input.reads++;
+    return input.seconds;
+  };
+  let menu, ready, error;
+  const files = options.files ?? new Map();
+  const filename = path.join('/test', 'sip-and-rest-data.json');
+  if (options.seed) files.set(filename, options.seed);
+  const windows = {}, handlers = {}, timers = [];
+  const overlayList = [];
+  let dndResponder = null;
+  let dndSpawns = 0;
+  let dndKilled = false;
+  const noop = () => {};
+  class Window {
+    webContents = { send: () => { view.messages++; } };
+    constructor(config) {
+      this.isToast = config.width === 430;
+      this.isOverlay = config.fullscreen;
+      this.visible = false;
+      this.url = '';
+      if (this.isOverlay) overlayList.push(this);
+    }
+    loadURL(url) {
+      this.url = url;
+      const hash = url.split('#')[1];
+      windows[hash] = this.webContents;
+    }
+    once(_, cb) {
+      if ((options.deferToast && this.isToast) || (options.deferOverlay && this.isOverlay)) ready = cb;
+      else cb();
+    }
+    setPosition(x, y) { view.bounds = { x, y, width: 430, height: 264 }; }
+    getBounds() { return view.bounds; }
+    isVisible() { return this.isToast ? view.visible : this.isOverlay ? this.visible : !options.hidden; }
+    show() {
+      this.visible = true;
+      if (this.isOverlay) view.overlayShows++;
+    }
+    showInactive() { view.visible = true; view.reveals++; }
+    hide() {
+      this.visible = false;
+      if (this.webContents === windows.toast) view.visible = false;
+    }
+    isDestroyed() { return false; }
+  }
+  for (const method of ['on', 'focus',
+    'setFullScreen', 'setBounds', 'setAlwaysOnTop', 'setClosable']) Window.prototype[method] = noop;
+  const electron = {
+    app: {
+      quit: noop, requestSingleInstanceLock: () => true, on: noop, getVersion: () => 'test',
+      whenReady: () => ({ then: cb => cb() }), getPath: () => '/test',
+    },
+    BrowserWindow: Window,
+    ipcMain: { handle: (key, cb) => { handlers[key] = cb; } },
+    globalShortcut: { register: (key, cb) => { escape = cb; } },
+    protocol: { registerSchemesAsPrivileged: noop, handle: noop },
+    Tray: class { on() {} setToolTip() {} setContextMenu() {} },
+    nativeImage: {
+      createFromDataURL: noop,
+      createFromBuffer: buf => ({
+        isEmpty: () => buf.length < 10,
+        getSize: () => ({ width: 512, height: 512 }),
+        resize: () => ({ toPNG: () => buf }),
+      }),
+    },
+    Menu: { buildFromTemplate: items => { menu = items; view.menuBuilds++; } },
+    screen, powerMonitor, dialog: { showErrorBox: (_, message) => { error = message; } },
+  };
+  const dndState = { code: 0, fail: false };
+  const fakeChild = {
+    killed: false,
+    stdout: new EventEmitter(),
+    stdin: {
+      write() {
+        if (dndState.fail) throw new Error('dnd write fail');
+        if (dndResponder) dndResponder(dndState.code);
+      },
+      end() {},
+    },
+    on() {},
+    kill() { this.killed = true; dndKilled = true; },
+  };
+  fakeChild.stdout.setEncoding = noop;
+  dndResponder = code => fakeChild.stdout.emit('data', `${code}\n`);
+  const modules = {
+    electron, 'electron-updater': { autoUpdater: { on: noop } },
+    'node:child_process': {
+      spawn: () => {
+        dndSpawns++;
+        dndKilled = false;
+        fakeChild.killed = false;
+        return fakeChild;
+      },
+    },
+    'node:fs': {
+      existsSync: key => files.has(key) || Array.from(files.keys()).some(k => k.startsWith(key + path.sep)),
+      mkdirSync: noop,
+      statSync: key => ({ isFile: () => files.has(key), size: files.has(key) ? (Buffer.isBuffer(files.get(key)) ? files.get(key).length : Buffer.byteLength(files.get(key))) : 0 }),
+      readFileSync: key => files.get(key),
+      unlinkSync: key => files.delete(key),
+      rmSync: dir => {
+        for (const key of Array.from(files.keys())) {
+          if (key === dir || key.startsWith(dir + path.sep)) files.delete(key);
+        }
+      },
+      writeFileSync(key, data, flags) {
+        if (failWrite || (options.failure && key.endsWith(options.failure))) throw new Error('test disk full');
+        if (flags?.flag === 'wx' && files.has(key)) throw new Error('already exists');
+        files.set(key, data);
+        if (key === filename) disk = JSON.parse(data);
+      },
+      renameSync(from, to) {
+        if (options.failure === 'rename') throw new Error('cannot replace');
+        files.set(to, files.get(from));
+        files.delete(from);
+        disk = JSON.parse(files.get(to));
+      },
+    },
+    'node:crypto': require('node:crypto'), 'node:path': path,
+  };
+  vm.runInNewContext(bundle, {
+    __dirname, Buffer, URL, Response: class { constructor(b, i) { this.b = b; this.i = i; } },
+    console: { ...console, error: (...args) => { if (!failWrite) console.error(...args); }, warn: noop },
+    process: { env: {}, argv: [], platform: 'win32' }, require: id => modules[id],
+    Date: class extends Date {
+      constructor(...args) { super(...(args.length ? args : [now])); }
+      static now() { return now; }
+    },
+    setInterval: cb => {
+      if (!tick) tick = cb;
+      else timers.push({ repeat: cb });
+      return timers.length;
+    },
+    clearInterval: noop,
+    setTimeout: cb => timers.push(cb),
+  });
+  const call = (key, ...args) => handlers[key]({ sender: windows.main }, ...args);
+  const state = () => call('state:get');
+  const act = (payload, action) => handlers['reminder:action'](
+    { sender: payload.active ? windows.overlay : windows.toast }, payload.displayId, action);
+  const advance = seconds => {
+    for (let i = 0; i < seconds; i++) {
+      now += 1000;
+      const runNow = [];
+      for (const t of timers.splice(0)) {
+        if (typeof t === 'function') runNow.push(t);
+        else timers.push(t);
+      }
+      runNow.forEach(cb => cb());
+      tick();
+    }
+  };
+  const pollDnd = () => timers.filter(t => typeof t === 'object' && t.repeat).forEach(t => t.repeat());
+  const configure = (strictMode = false) => call('event:update', rest, {
+    schedule: { type: 'interval', intervalMin: 5 },
+    presentation: { style: 'overlay', strictMode, snoozeMinutes: 1 },
+  });
+  function choose(label) {
+    const item = menu.flatMap(entry => entry.submenu ?? [entry]).find(e => e.label?.startsWith(label));
+    assert.ok(item, label);
+    item.click();
+  }
+  return {
+    call, state, advance, act, configure, escape, fail: flag => { failWrite = flag; }, disk: () => disk,
+    choose, input, view, files, filename, error, screen, ready: () => ready(),
+    signal: name => powerMonitor.emit(name), jump: seconds => { now += seconds * 1000; },
+    dnd: dndState, pollDnd, dndStats: () => ({ spawns: dndSpawns, killed: dndKilled }),
+    overlays: () => overlayList,
+    mirrorAct: (payload, action) => handlers['reminder:action']({ sender: windows['overlay-mirror'] }, payload.displayId, action),
+  };
+}
+
+test('30 秒预告只推迟一次，旧操作失效，严格模式保留紧急退出', () => {
+  const { configure, advance, state, act, escape, disk } = session();
+  configure(true);
+  advance(269);
+  assert.equal(state().preview, null);
+  advance(1);
+  const first = state().preview;
+  assert.equal(first.seconds, 30);
+  assert.equal(state().activeToast, null);
+  assert.ok(act(first, 'snooze'));
+  assert.equal(act(first, 'start'), false);
+  advance(30);
+  const second = state().preview;
+  assert.equal(second.roundId, first.roundId);
+  assert.equal(second.quote, first.quote);
+  assert.equal(second.canSnooze, false);
+  assert.equal(act(second, 'snooze'), false);
+  advance(30);
+  const overlay = state().overlay;
+  assert.equal(overlay.characterId, first.characterId);
+  assert.ok(overlay.strictMode);
+  assert.equal(act(second, 'start'), false);
+  for (const action of ['snooze', 'dismiss', 'complete']) assert.equal(act(overlay, action), false);
+  assert.equal(disk().eventLogs.length, 0);
+  escape();
+  assert.equal(state().overlay.active, false);
+  assert.equal(disk().eventLogs[0].status, 'skipped');
+});
+
+test('暂停冻结，恢复换展示标识，立即开始只结算一次', () => {
+  const { call, state, advance, configure, act, disk } = session();
+  configure();
+  advance(270);
+  const stale = state().preview;
+  call('timer:toggle-pause');
+  advance(40);
+  assert.equal(state().preview, null);
+  call('timer:toggle-pause');
+  advance(1);
+  const current = state().preview;
+  assert.equal(current.seconds, 29);
+  assert.equal(current.roundId, stale.roundId);
+  assert.equal(act(stale, 'start'), false);
+  assert.ok(act(current, 'start'));
+  assert.equal(state().overlay.remainingSec, 300);
+  advance(300);
+  assert.equal(state().celebration.characterId, current.characterId);
+  assert.equal(disk().eventLogs.length, 1);
+  assert.equal(disk().eventLogs[0].durationSec, 300);
+});
+
+test('反馈和过期点击不干扰下一条，主动打卡独立计数', () => {
+  const { call, state, advance, act, disk } = session();
+  call('test:event-toast', water);
+  const first = state().activeToast;
+  assert.ok(act(first, 'complete'));
+  assert.equal(act(first, 'complete'), false);
+  assert.equal(state().feedback.characterId, first.characterId);
+  call('test:event-toast', water);
+  const second = state().activeToast;
+  assert.notEqual(first.characterId, second.characterId);
+  advance(1);
+  assert.equal(state().activeToast.displayId, second.displayId);
+  assert.equal(act(first, 'dismiss'), false);
+  act(second, 'dismiss');
+  call('event:check-in', water);
+  call('event:check-in', water);
+  assert.equal(disk().eventLogs.length, 3);
+});
+
+test('正式弹窗占用预告时间时不重复提示，遮罩结束后恢复原队列', () => {
+  const { call, state, advance, configure, act } = session();
+  configure();
+  call('test:event-toast', water);
+  const toast = state().activeToast;
+  advance(270);
+  assert.equal(state().preview, null);
+  advance(30);
+  assert.equal(state().pendingToastCount, 1);
+  act(state().overlay, 'dismiss');
+  assert.equal(state().activeToast.roundId, toast.roundId);
+  assert.equal(act(toast, 'complete'), false);
+});
+
+test('编辑、重置、禁用和恢复默认均撤销旧预告', () => {
+  for (const [name, patch] of [['update', { name: '休息一下' }], ['reset-timer'], ['toggle', false], ['reset-builtin']]) {
+    const { call, state, advance, configure, act } = session();
+    configure();
+    advance(270);
+    const preview = state().preview;
+    call('event:' + name, rest, patch);
+    assert.equal(state().preview, null);
+    assert.equal(act(preview, 'start'), false);
+  }
+});
+
+test('固定时间不预告，15 分钟边界内仅触发一次，超过则跳过', () => {
+  for (const seconds of [900, 901]) {
+    const { call, advance, state, act } = session();
+    call('event:update', rest, {
+      schedule: { type: 'daily', times: ['09:00'], weekdays: [] },
+      presentation: { style: 'overlay', strictMode: false, snoozeMinutes: 5 },
+    });
+    call('timer:toggle-pause');
+    advance(seconds);
+    call('timer:toggle-pause');
+    assert.equal(state().preview, null);
+    assert.equal(state().overlay.active, seconds === 900);
+    if (state().overlay.active) act(state().overlay, 'dismiss');
+    advance(1);
+    assert.equal(state().overlay.active, false);
+  }
+});
+
+test('两条同时预告按事件顺序，已显示的正式弹窗可以抢占预告', () => {
+  const { configure, state, call, advance, act } = session();
+  configure();
+  const template = state().events.find(e => e.id === rest);
+  call('event:create', { ...template, name: '伸展' });
+  advance(270);
+  const first = state().preview;
+  assert.equal(first.eventId, rest);
+  call('test:event-toast', water);
+  assert.equal(state().preview, null);
+  assert.equal(act(first, 'start'), false);
+  act(state().activeToast, 'dismiss');
+  advance(5);
+  assert.equal(state().preview, null);
+  advance(25);
+  assert.equal(state().overlay.eventId, rest);
+  act(state().overlay, 'dismiss');
+  advance(1);
+  assert.ok(state().overlay.active);
+  assert.notEqual(state().overlay.eventId, rest);
+});
+
+test('指定角色、直接完成和达标提示不重复', () => {
+  const { state, call, act } = session();
+  const ev = state().events.find(e => e.id === rest);
+  call('event:update', rest, {
+    completion: { ...ev.completion, dailyGoal: 2 },
+    visual: { ...ev.visual, characterId: 'sky-runner' },
+  });
+  for (const kind of ['completed', 'goal', 'completed']) {
+    call('test:event-toast', rest);
+    assert.ok(act(state().activeToast, 'complete'));
+    assert.equal(state().celebration.characterId, 'sky-runner');
+    assert.equal(state().feedback.kind, kind);
+  }
+});
+
+test('写入失败时不显示成功反馈，原操作可以重试', () => {
+  const { call, state, fail, act, disk } = session();
+  call('test:event-toast', water);
+  const first = state().activeToast;
+  fail(true);
+  assert.equal(act(first, 'complete'), false);
+  assert.equal(state().feedback, null);
+  assert.equal(state().eventLogs.length, 0);
+  fail(false);
+  assert.ok(act(first, 'complete'));
+  assert.equal(disk().eventLogs.length, 1);
+});
+
+const daily = { type: 'daily', times: ['09:00'], weekdays: [] };
+const remaining = (s, id = rest) => s.state().eventRuntime[id].remainingSec;
+
+test('暂停后不推进队列，按原时刻过滤过期项，保持后续顺序', () => {
+  for (const age of [900, 901]) {
+    const s = session();
+    s.call('event:update', rest, { schedule: daily });
+    s.call('event:create', { ...s.state().events[0], name: '第三个' });
+    const third = s.state().events.find(e => e.name === '第三个').id;
+    s.call('test:event-toast', water);
+    s.jump(719);
+    s.advance(1);
+    s.call('test:event-toast', third);
+    s.choose('一直暂停');
+    s.act(s.state().activeToast, 'dismiss');
+    assert.equal(s.state().activeToast, null);
+    assert.equal(s.state().pendingToastCount, 2);
+    s.jump(age - 720);
+    s.choose('立即恢复');
+    if (age === 900) {
+      assert.equal(s.state().activeToast.eventId, rest);
+      s.act(s.state().activeToast, 'complete');
+    }
+    assert.equal(s.state().activeToast.eventId, third);
+    assert.equal(s.state().eventLogs.length, age === 900 ? 1 : 0);
+    assert.equal(Object.keys(s.disk().triggeredSlots).length, 1);
+  }
+});
+
+test('窗口加载中暂停不会闪现，恢复后旧按钮失效', () => {
+  const s = session({ deferToast: true });
+  s.call('test:event-toast', water);
+  const old = s.state().activeToast;
+  s.choose('15 分钟');
+  s.ready();
+  assert.equal(s.view.reveals, 0);
+  s.choose('立即恢复');
+  assert.equal(s.view.reveals, 1);
+  assert.equal(s.act(old, 'complete'), false);
+  assert.equal(s.state().activeToast.characterId, old.characterId);
+});
+
+test('排队中取消、改期或删除的提醒不再显示', () => {
+  for (const action of ['toggle', 'delete', 'update']) {
+    const s = session();
+    s.call('event:create', { ...s.state().events[0], schedule: daily, name: '自定义' });
+    const id = s.state().events.find(e => e.name === '自定义').id;
+    s.call('test:event-toast', water);
+    s.advance(1);
+    assert.equal(s.state().pendingToastCount, 1);
+    s.choose('一直暂停');
+    s.call('event:' + action, id, action === 'update' ? { schedule: { ...daily, times: ['11:00'] } } : false);
+    s.act(s.state().activeToast, 'dismiss');
+    s.choose('立即恢复');
+    assert.equal(s.state().activeToast, null);
+    assert.equal(s.state().pendingToastCount, 0);
+  }
+});
+
+test('托盘可覆盖截止时间，休眠计入暂停，跨年仍在次日九点恢复', () => {
+  const s = session({ now: new Date(2026, 11, 31, 14).getTime() });
+  s.choose('30 分钟');
+  s.jump(600);
+  s.choose('1 小时');
+  s.jump(1200);
+  s.advance(1);
+  assert.match(s.state().pauseLabel, /15:10/);
+  s.choose('暂停至明天');
+  assert.equal(s.state().pauseUntil, new Date(2027, 0, 1, 9).getTime());
+  s.signal('lock-screen');
+  s.signal('suspend');
+  s.jump(86400);
+  s.signal('resume');
+  assert.equal(s.state().userPaused, false);
+  assert.equal(s.state().paused, true);
+  s.signal('unlock-screen');
+  assert.equal(s.state().paused, false);
+  assert.equal(remaining(s), 3600);
+});
+
+test('锁屏、休眠和人工暂停分别解除，重复通知不多扣计时', () => {
+  const s = session();
+  s.choose('15 分钟');
+  s.choose('一直暂停');
+  for (const signal of ['lock-screen', 'lock-screen', 'suspend', 'unlock-screen', 'resume', 'resume']) s.signal(signal);
+  s.jump(1000);
+  s.advance(1);
+  assert.equal(s.state().paused, true);
+  s.call('timer:toggle-pause', false);
+  assert.equal(remaining(s), 3600);
+  s.advance(1);
+  assert.equal(remaining(s), 3599);
+});
+
+test('已显示的固定提醒锁屏后保留同轮，未展示项仍按时效过滤', () => {
+  const s = session();
+  s.call('event:update', water, { schedule: daily });
+  s.advance(1);
+  const original = s.state().activeToast;
+  s.signal('lock-screen');
+  assert.equal(s.view.visible, false);
+  s.jump(1200);
+  s.signal('unlock-screen');
+  s.signal('unlock-screen');
+  assert.equal(s.state().activeToast.roundId, original.roundId);
+  assert.equal(s.view.reveals, 2);
+  assert.equal(s.act(original, 'complete'), false);
+});
+
+test('锁屏冻结严格计时，人工暂停不阻塞已有遮罩', () => {
+  const s = session();
+  s.configure(true);
+  s.call('test:event-overlay', rest);
+  s.signal('lock-screen');
+  s.advance(600);
+  assert.equal(s.state().overlay.remainingSec, 300);
+  assert.equal(s.state().eventLogs.length, 0);
+  s.choose('一直暂停');
+  s.signal('unlock-screen');
+  s.advance(1);
+  assert.equal(s.state().overlay.remainingSec, 299);
+  s.escape();
+  assert.equal(s.state().overlay.active, false);
+  assert.ok(s.state().paused);
+});
+
+test('定时暂停期间冻结间隔推迟，固定时间推迟保留绝对截止时间', () => {
+  const s = session();
+  s.call('event:update', rest, { schedule: daily });
+  s.call('test:event-toast', water);
+  s.act(s.state().activeToast, 'snooze');
+  s.advance(1);
+  s.act(s.state().activeToast, 'snooze');
+  s.signal('suspend');
+  s.jump(1800);
+  s.signal('resume');
+  s.signal('resume');
+  assert.equal(remaining(s, water), 299);
+  assert.equal(s.state().activeToast.eventId, rest);
+  assert.equal(s.state().pendingToastCount, 0);
+});
+
+test('空闲检测按需采样，阈值前不重置，返回后只重算内置休息', () => {
+  const s = session();
+  s.advance(40);
+  assert.equal(s.input.reads, 0);
+  s.call('settings:update', { idleBreakEnabled: true });
+  s.advance(30);
+  assert.ok(s.input.reads <= 8);
+  s.input.seconds = 299;
+  s.advance(5);
+  assert.equal(remaining(s), 3525);
+  s.input.seconds = 300;
+  s.advance(1);
+  assert.equal(s.state().eventRuntime[rest].idle, true);
+  s.advance(30);
+  assert.equal(remaining(s), 3525);
+  assert.equal(remaining(s, water), 2700 - 106);
+  s.input.seconds = 0;
+  s.advance(1);
+  assert.equal(remaining(s), 3600);
+  s.advance(1);
+  assert.equal(remaining(s), 3599);
+  assert.equal(s.state().eventLogs.length, 0);
+});
+
+test('离席撤销预告，不解除手动暂停，不修改已主动推迟的计划', () => {
+  const s = session();
+  s.configure();
+  s.call('settings:update', { idleBreakEnabled: true });
+  s.advance(270);
+  assert.ok(s.state().preview);
+  s.input.seconds = 305;
+  s.advance(5);
+  assert.equal(s.state().preview, null);
+  s.choose('一直暂停');
+  s.input.seconds = 0;
+  s.advance(5);
+  assert.equal(s.state().paused, true);
+  s.choose('立即恢复');
+  assert.equal(remaining(s), 300);
+  s.advance(270);
+  s.act(s.state().preview, 'snooze');
+  s.input.seconds = 305;
+  s.advance(30);
+  assert.ok(s.state().preview);
+  assert.equal(s.state().preview.canSnooze, false);
+  assert.equal(remaining(s), 30);
+});
+
+test('空闲读取异常或关闭设置时恢复原计时，固定休息不受空闲影响', () => {
+  const s = session();
+  s.input.seconds = 999;
+  s.call('settings:update', { idleBreakEnabled: true });
+  s.advance(3);
+  s.input.seconds = NaN;
+  s.advance(1);
+  assert.equal(remaining(s), 3599);
+  s.input.seconds = 999;
+  s.advance(5);
+  s.call('settings:update', { idleBreakEnabled: false });
+  const rem = remaining(s);
+  s.advance(1);
+  assert.equal(remaining(s), rem - 1);
+  s.call('settings:update', { idleBreakEnabled: true });
+  s.call('event:update', rest, { schedule: daily });
+  s.advance(1);
+  assert.equal(s.state().activeToast.eventId, rest);
+});
+
+test('每轮 1～3 次推迟跨预告、普通遮罩共享，改文案不返还次数', () => {
+  for (const limit of [1, 2, 3]) {
+    const s = session();
+    s.configure();
+    s.call('event:update', rest, { presentation: { snoozeLimit: limit } });
+    s.advance(270);
+    const preview = s.state().preview;
+    assert.ok(s.act(preview, 'snooze'));
+    assert.equal(s.act(preview, 'snooze'), false);
+    s.call('event:update', rest, { name: '休息' });
+    for (let i = 1; i <= limit; i++) {
+      s.advance(30);
+      assert.equal(s.state().preview.canSnooze, i < limit);
+      s.advance(30);
+      const overlay = s.state().overlay;
+      assert.equal(overlay.roundId, preview.roundId);
+      assert.equal(overlay.canSnooze, i < limit);
+      assert.equal(s.act(overlay, 'snooze'), i < limit);
+    }
+    s.act(s.state().overlay, 'dismiss');
+    s.advance(270);
+    assert.equal(s.state().preview.canSnooze, true);
+  }
+});
+
+test('弹窗与点击启动的遮罩共享上限，下调后立即生效', () => {
+  const s = session();
+  s.call('event:update', rest, { presentation: { snoozeLimit: 3, snoozeMinutes: 1 } });
+  s.call('test:event-toast', rest);
+  s.act(s.state().activeToast, 'snooze');
+  s.advance(60);
+  const active = s.state().activeToast;
+  s.call('event:update', rest, { presentation: { snoozeLimit: 1 } });
+  assert.equal(s.state().activeToast.canSnooze, false);
+  assert.equal(s.act(active, 'snooze'), false);
+  s.act(active, 'start');
+  assert.equal(s.act(s.state().overlay, 'snooze'), false);
+});
+
+test('复用窗口按当前鼠标定位，拔屏回退主屏，显示中不追踪鼠标', () => {
+  const { call, act, state, screen, view } = session();
+  const secondary = { id: 2, scaleFactor: 1.5, workArea: { x: -1440, y: -120, width: 1440, height: 900 } };
+  view.displays.push(secondary);
+  view.cursor = secondary;
+  call('test:event-toast', water);
+  assert.equal(view.bounds.x, 1472);
+  call('settings:update', { toastPlacement: 'cursor' });
+  call('test:event-toast', rest);
+  act(state().activeToast, 'complete');
+  const id = state().activeToast.displayId;
+  assert.equal(view.bounds.x, -448);
+  assert.equal(view.bounds.y, 500);
+  view.cursor = view.primary;
+  screen.emit('display-metrics-changed');
+  assert.equal(view.bounds.x, -448);
+  view.displays.pop();
+  screen.emit('display-removed');
+  assert.equal(view.bounds.x, 1472);
+  assert.equal(state().activeToast.displayId, id);
+});
+
+function legacyData() {
+  const s = session();
+  s.call('event:check-in', water);
+  s.call('event:update', rest, { schedule: daily });
+  s.advance(1);
+  const data = s.disk();
+  data.schemaVersion = 2;
+  for (const ev of data.events) delete ev.presentation.snoozeLimit;
+  delete data.settings.idleBreakEnabled;
+  delete data.settings.idleBreakMinutes;
+  delete data.settings.toastPlacement;
+  return data;
+}
+
+test('v2 备份升级保留事件、记录和时间槽，重启仅保留持久化偏好', () => {
+  const data = legacyData();
+  const seed = JSON.stringify(data);
+  const s = session({ seed });
+  assert.equal(s.disk().schemaVersion, 4);
+  assert.deepEqual(s.disk().eventLogs, data.eventLogs);
+  assert.deepEqual(s.disk().triggeredSlots, data.triggeredSlots);
+  assert.equal(s.disk().events[1].presentation.snoozeLimit, null);
+  assert.equal(s.disk().events[1].presentation.previewSeconds, 30);
+  assert.equal(s.disk().settings.toastPlacement, 'primary');
+  assert.equal(s.disk().settings.idleBreakEnabled, false);
+  assert.equal(s.disk().settings.dndSyncEnabled, false);
+  assert.equal(s.disk().settings.workHoursEnabled, false);
+  assert.equal(s.disk().settings.overlayScope, 'primary');
+  assert.deepEqual(s.disk().customCharacters, []);
+  const backup = [...s.files.keys()].find(k => k.endsWith('.bak'));
+  assert.equal(s.files.get(backup), seed);
+  s.call('settings:update', { idleBreakEnabled: true, idleBreakMinutes: 8, toastPlacement: 'cursor' });
+  s.choose('一直暂停');
+  const restarted = session({ files: s.files });
+  restarted.advance(1);
+  assert.equal(restarted.state().activeToast, null);
+  assert.equal(restarted.state().paused, false);
+  assert.equal(restarted.state().settings.idleBreakMinutes, 8);
+  assert.equal(restarted.state().settings.toastPlacement, 'cursor');
+  assert.equal(s.files.size, 2);
+});
+
+test('v1 直接升级到 v4，保留两类历史记录和备份', () => {
+  const seed = JSON.stringify({
+    settings: { waterIntervalMin: 35, useFullscreenOverlay: true },
+    waterLogs: [{ id: 'one', timestamp: 1000 }],
+    breakLogs: [{ id: 'two', timestamp: 2000, status: 'skipped', durationSec: 5 }],
+  });
+  const s = session({ seed });
+  assert.equal(s.disk().schemaVersion, 4);
+  assert.deepEqual(s.disk().eventLogs.map(e => e.id), ['one', 'two']);
+  assert.equal(s.disk().events[0].schedule.intervalMin, 35);
+  assert.ok([...s.files.values()].includes(seed));
+});
+
+test('备份、写入或替换失败都保留原件，未知版本和损坏数据拒绝写回', () => {
+  const seed = JSON.stringify(legacyData());
+  for (const failure of ['.bak', '.tmp', 'rename']) {
+    const s = session({ seed, failure });
+    assert.ok(s.error);
+    assert.equal(s.files.get(s.filename), seed);
+    assert.equal([...s.files.keys()].some(k => k.endsWith('.tmp')), false);
+  }
+  for (const raw of ['bad JSON', '{}', '{"schemaVersion":2}', '{"schemaVersion":99,"events":[]}']) {
+    const s = session({ seed: raw });
+    assert.ok(s.error);
+    assert.equal(s.files.get(s.filename), raw);
+    assert.equal(s.files.size, 1);
+  }
+});
+
+test('隐藏主窗口时，普通倒计时不发送状态、不重建托盘菜单，定时暂停自动到期', () => {
+  const s = session({ hidden: true });
+  const { messages, menuBuilds } = s.view;
+  s.advance(120);
+  assert.equal(s.view.messages, messages);
+  assert.equal(s.view.menuBuilds, menuBuilds);
+  s.choose('15 分钟');
+  s.advance(899);
+  assert.equal(s.state().paused, true);
+  s.advance(1);
+  assert.equal(s.state().paused, false);
+  assert.equal(remaining(s), 3480);
+  s.advance(1);
+  assert.equal(remaining(s), 3479);
+});
+
+test('自动遮罩首次加载中暂停，不闪现也不消耗休息时间', () => {
+  const s = session({ deferOverlay: true });
+  s.configure(true);
+  s.advance(300);
+  s.choose('一直暂停');
+  s.ready();
+  s.advance(60);
+  assert.equal(s.view.overlayShows, 0);
+  assert.equal(s.state().overlay.remainingSec, 300);
+  s.choose('立即恢复');
+  assert.equal(s.view.overlayShows, 1);
+  s.advance(1);
+  assert.equal(s.state().overlay.remainingSec, 299);
+});
+
+test('锁屏时长本身不算离席，锁屏前已确认离席则解锁后只重算一次', () => {
+  for (const confirmed of [false, true]) {
+    const s = session();
+    s.advance(100);
+    s.input.seconds = confirmed ? 300 : 30;
+    s.call('settings:update', { idleBreakEnabled: true });
+    s.signal('lock-screen');
+    s.jump(600);
+    s.input.seconds = confirmed ? 0 : 630;
+    s.signal('unlock-screen');
+    s.input.seconds = 0;
+    s.advance(6);
+    assert.equal(remaining(s), confirmed ? 3594 : 3494);
+    assert.equal(s.state().eventLogs.length, 0);
+  }
+});
+
+test('空闲阈值、位置与推迟上限校验，改名和恢复默认保留正确偏好', () => {
+  const s = session();
+  s.call('settings:update', { idleBreakMinutes: Infinity, toastPlacement: 'unknown' });
+  assert.equal(s.state().settings.idleBreakMinutes, 5);
+  assert.equal(s.state().settings.toastPlacement, 'primary');
+  s.call('settings:update', { idleBreakMinutes: 88 });
+  assert.equal(s.state().settings.idleBreakMinutes, 60);
+  s.call('event:update', water, { presentation: { snoozeLimit: 4 } });
+  assert.equal(s.state().events[0].presentation.snoozeLimit, null);
+  s.call('event:update', water, { presentation: { snoozeLimit: 2 } });
+  s.call('event:update', water, { name: '补水' });
+  assert.equal(s.disk().events[0].presentation.snoozeLimit, 2);
+  s.call('event:reset-builtin', water);
+  assert.equal(s.disk().events[0].presentation.snoozeLimit, null);
+  assert.equal(s.disk().settings.idleBreakMinutes, 60);
+});
+
+// Phase 3 tests
+test('v3 升级到 v4 生成备份并补齐第三阶段默认设置', () => {
+  const base = legacyData();
+  base.schemaVersion = 3;
+  base.settings.idleBreakEnabled = true;
+  base.settings.idleBreakMinutes = 7;
+  base.settings.toastPlacement = 'cursor';
+  for (const ev of base.events) ev.presentation.snoozeLimit = 2;
+  const seed = JSON.stringify(base);
+  const s = session({ seed });
+  assert.equal(s.disk().schemaVersion, 4);
+  assert.equal(s.disk().settings.idleBreakMinutes, 7);
+  assert.equal(s.disk().settings.toastPlacement, 'cursor');
+  assert.equal(s.disk().settings.dndSyncEnabled, false);
+  assert.equal(s.disk().settings.workHoursEnabled, false);
+  assert.equal(s.disk().settings.overlayScope, 'primary');
+  assert.equal(s.disk().events[0].presentation.previewSeconds, 30);
+  assert.equal(s.disk().events[0].presentation.snoozeLimit, 2);
+  assert.equal(s.files.size, 2);
+  const second = session({ files: s.files });
+  assert.equal(second.files.size, 2);
+});
+
+test('Windows 勿扰联动：关闭不启动进程，与手动暂停重叠互不覆盖，异常静默降级', () => {
+  const s = session();
+  assert.equal(s.dndStats().spawns, 0);
+  s.dnd.code = 1;
+  s.call('settings:update', { dndSyncEnabled: true });
+  assert.equal(s.dndStats().spawns, 1);
+  assert.equal(s.state().dndActive, true);
+  assert.equal(s.state().paused, true);
+  assert.match(s.state().pauseLabel, /系统勿扰中/);
+  const remBefore = remaining(s, water);
+  s.advance(30);
+  assert.equal(remaining(s, water), remBefore);
+
+  // Overlap with manual pause
+  s.choose('1 小时');
+  s.dnd.code = 0;
+  s.pollDnd();
+  assert.equal(s.state().dndActive, false);
+  assert.equal(s.state().userPaused, true);
+  assert.equal(s.state().paused, true);
+
+  // Disable cleans up worker
+  s.call('settings:update', { dndSyncEnabled: false });
+  assert.equal(s.dndStats().killed, true);
+  s.choose('立即恢复');
+  assert.equal(s.state().paused, false);
+
+  // Failure degrades safely without freezing reminders
+  s.dnd.fail = true;
+  s.call('settings:update', { dndSyncEnabled: true });
+  assert.equal(s.state().dndActive, false);
+  assert.equal(s.state().paused, false);
+});
+
+test('工作与午休时段：精确冻结间隔提醒，固定时间事件照常触发', () => {
+  // Monday 2026-12-21 11:59:55
+  const s = session({ now: new Date(2026, 11, 21, 11, 59, 55).getTime() });
+  s.call('settings:update', {
+    workHoursEnabled: true,
+    workHours: [
+      { weekdays: [1, 2, 3, 4, 5], start: '09:00', end: '12:00' },
+      { weekdays: [1, 2, 3, 4, 5], start: '13:30', end: '18:00' },
+    ],
+  });
+  s.call('event:update', rest, {
+    schedule: { type: 'daily', times: ['12:00'], weekdays: [1, 2, 3, 4, 5] },
+    presentation: { style: 'toast' },
+  });
+  const waterStart = remaining(s, water);
+  s.advance(5); // 12:00:00 -> enters lunch break AND daily rest hits 12:00
+  assert.equal(s.state().outsideWorkHours, true);
+  assert.equal(remaining(s, water), waterStart - 4);
+  assert.equal(s.state().activeToast?.eventId, rest);
+  s.act(s.state().activeToast, 'dismiss');
+
+  // During lunch, water stays frozen
+  s.advance(60);
+  assert.equal(remaining(s, water), waterStart - 4);
+  // Manual check-in works during lunch without unfreezing
+  s.call('event:check-in', water);
+  assert.equal(s.state().eventLogs.filter(l => l.eventId === water && l.status === 'completed').length, 1);
+  assert.equal(s.state().outsideWorkHours, true);
+  const afterCheckIn = remaining(s, water);
+  s.advance(10);
+  assert.equal(remaining(s, water), afterCheckIn);
+
+  // Resume at 13:30:00 (currently 12:01:10 -> 13:30:00 is 5330s)
+  s.jump(13 * 3600 + 30 * 60 - (12 * 3600 + 70) - 1);
+  s.advance(1);
+  assert.equal(s.state().outsideWorkHours, false);
+  assert.equal(remaining(s, water), afterCheckIn - 1);
+});
+
+test('预告时长可配置为 0/15/60 秒，推迟时长不大于预告时长时不重复预告', () => {
+  const s = session();
+  s.call('event:update', rest, {
+    schedule: { type: 'interval', intervalMin: 5 },
+    presentation: { style: 'overlay', strictMode: false, snoozeMinutes: 1, previewSeconds: 60 },
+  });
+  s.advance(239);
+  assert.equal(s.state().preview, null);
+  s.advance(1); // 60s remaining
+  assert.equal(s.state().preview?.seconds, 60);
+  assert.equal(s.act(s.state().preview, 'snooze'), true);
+  // snooze 1 min == 60s <= previewSeconds(60): skip re-preview
+  s.advance(59);
+  assert.equal(s.state().preview, null);
+  s.advance(1);
+  assert.equal(s.state().overlay.active, true);
+  s.escape();
+
+  // Disable preview with 0
+  s.call('event:update', rest, { presentation: { previewSeconds: 0 } });
+  s.advance(299);
+  assert.equal(s.state().preview, null);
+  assert.equal(s.state().overlay.active, false);
+  s.advance(1);
+  assert.equal(s.state().overlay.active, true);
+});
+
+test('弹窗支持指定显示器并在拔屏后回退主屏', () => {
+  const s = session();
+  const second = { id: 2, bounds: { x: 1920, y: 0, width: 1280, height: 1024 }, workArea: { x: 1920, y: 0, width: 1280, height: 980 } };
+  s.view.displays.push(second);
+  s.call('settings:update', { toastPlacement: 'display', toastDisplayId: 2 });
+  s.call('test:event-toast', water);
+  assert.equal(s.view.bounds.x, 1920 + 1280 - 430 - 18);
+  s.act(s.state().activeToast, 'dismiss');
+  s.advance(2);
+
+  // Unplug display 2 -> falls back to primary
+  s.view.displays.pop();
+  s.screen.emit('display-removed');
+  s.call('test:event-toast', water);
+  assert.equal(s.view.bounds.x, 1920 - 430 - 18);
+});
+
+test('多屏全屏遮罩：主操作屏与副屏同步，副屏拒绝操作，拔副屏不中断，紧急退出全关且只记一次', () => {
+  const s = session();
+  const second = { id: 2, bounds: { x: 1920, y: 0, width: 1280, height: 1024 }, workArea: { x: 1920, y: 0, width: 1280, height: 980 } };
+  s.view.displays.push(second);
+  s.call('settings:update', { overlayScope: 'all' });
+  s.configure(true);
+  s.call('event:start-timed', rest);
+  assert.equal(s.overlays().length, 2);
+  assert.ok(s.overlays().every(w => w.visible));
+  // Mirror window cannot operate overlay
+  assert.equal(s.mirrorAct(s.state().overlay, 'dismiss'), false);
+  s.advance(2);
+  assert.equal(s.state().overlay.remainingSec, 298);
+  // Remove secondary screen -> no interruption
+  s.view.displays.pop();
+  s.screen.emit('display-removed');
+  assert.equal(s.state().overlay.active, true);
+  assert.equal(s.state().overlay.remainingSec, 298);
+  // Emergency escape closes all and logs skipped once
+  s.escape();
+  assert.equal(s.state().overlay.active, false);
+  assert.ok(s.overlays().every(w => !w.visible));
+  assert.equal(s.state().eventLogs.filter(l => l.eventId === rest && l.status === 'skipped').length, 1);
+});
+
+test('自定义角色导入校验、绑定事件、删除回退 auto 并清理目录', () => {
+  const s = session();
+  const validPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+  const badFile = Buffer.from('not an image');
+  const pngPath = '/test/cat.png';
+  const badPath = '/test/fake.png';
+  s.files.set(pngPath, validPng);
+  s.files.set(badPath, badFile);
+
+  const rejected = s.call('character:import', {
+    zhName: '假图',
+    bg: '#FFAA55',
+    includeInAuto: true,
+    poseFiles: { idle: badPath },
+  });
+  assert.equal(rejected.ok, false);
+  assert.equal(s.state().customCharacters.length, 0);
+
+  const imported = s.call('character:import', {
+    zhName: '橘座',
+    bg: '#FFAA55',
+    includeInAuto: false,
+    poseFiles: { idle: pngPath },
+  });
+  assert.equal(imported.ok, true);
+  assert.equal(s.state().customCharacters.length, 1);
+  const customId = s.state().customCharacters[0].id;
+  s.call('event:update', water, { visual: { ...s.state().events[0].visual, characterId: customId } });
+
+  // Delete without fallback returns referenced events
+  const blocked = s.call('character:delete', customId, false);
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.referencedEvents[0].id, water);
+
+  // Confirm delete with fallback to auto
+  const deleted = s.call('character:delete', customId, true);
+  assert.equal(deleted.ok, true);
+  assert.equal(s.state().customCharacters.length, 0);
+  assert.equal(s.state().events.find(e => e.id === water).visual.characterId, 'auto');
+  assert.equal([...s.files.keys()].some(k => k.includes(customId)), false);
+});
+
+test('自定义角色支持导入真实 WebP（绕过 nativeImage 不支持 WebP 的限制）', () => {
+  const s = session();
+  const realWebp = fs.readFileSync(path.join(__dirname, 'fixtures/custom-character/idle.webp'));
+  const webpPath = '/test/orange-idle.webp';
+  const badWebpPath = '/test/bad.webp';
+  s.files.set(webpPath, realWebp);
+  s.files.set(badWebpPath, Buffer.from('RIFF\x10\x00\x00\x00WEBPVP8Xbroken'));
+
+  const badRes = s.call('character:import', {
+    zhName: '坏图',
+    bg: '#F4A261',
+    includeInAuto: true,
+    poseFiles: { idle: badWebpPath },
+  });
+  assert.equal(badRes.ok, false);
+
+  const okRes = s.call('character:import', {
+    zhName: '橘座',
+    bg: '#F4A261',
+    includeInAuto: true,
+    poseFiles: { idle: webpPath },
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.state.customCharacters[0].poses.idle, 'idle.webp');
+});
