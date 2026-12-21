@@ -1,12 +1,12 @@
 # Reminder Events Workshop
 
-Reminder Events Workshop (`提醒事件`) lets a user create custom reminder events from scratch or preset templates, configure interval or daily fixed-time schedules, choose check-in vs timed completion, pick a dedicated 3D character or `每次随机`, edit/reorder/pin/toggle events, delete custom events with two-step confirmation, and restore built-in events without being able to delete them.
+Reminder Events Workshop (`提醒事件`) lets a user create custom reminder events from scratch or preset templates, configure interval or daily fixed-time schedules, choose check-in vs timed completion, set per-round `snoozeLimit` and fullscreen `previewSeconds`, pick a dedicated built-in or custom character or `每次随机`, edit/reorder/pin/toggle events, delete custom events with two-step confirmation, and restore built-in events without being able to delete them.
 
 ## Sub-features
 
 - `events-create-blank` creates a custom interval or daily reminder from the blank modal.
 - `events-create-template` pre-fills and creates a reminder from a quick preset template (such as `起身拉伸` or `吃维生素 / 服药`).
-- `events-edit` modifies an existing event's name, schedule, completion, presentation, or 3D character and persists it.
+- `events-edit` modifies an existing event's name, schedule, completion, presentation (`snoozeLimit`, `previewSeconds`, `strictMode`), or character (built-in, imported custom, or `auto`) and persists it.
 - `events-toggle-pin-reorder` enables/disables an event, pins/unpins it, and reorders cards with up/down controls.
 - `events-delete-custom` deletes a custom event after clicking delete twice (`确认删除`), while keeping `builtin-water` and `builtin-break` non-deletable.
 - `events-reset-builtin` restores an edited built-in event back to its factory defaults.
@@ -56,9 +56,10 @@ Preconditions:
   - `node $CTL wait --session $SESSION --text "确认删除"`
   - `node $CTL click --session $SESSION --within "午后拉伸操" --title "删除自定义事件"`
   - `node $CTL wait --session $SESSION --gone "午后拉伸操"`
-- **Edit and restore built-in event.** Edit `喝水提醒` interval from `45` to `30`, save, then click restore default:
+- **Edit and restore built-in event.** Edit `喝水提醒` interval from `45` to `30`, set `每轮最多推迟` via `<select>`, save, then click restore default:
   - `node $CTL click --session $SESSION --within "喝水提醒" --text "编辑"`
   - `node $CTL fill --session $SESSION --label "每隔多少分钟提醒一次" --value "30"`
+  - `node $CTL fill --session $SESSION --label "每轮最多推迟" --value "2 次"`
   - `node $CTL click --session $SESSION --role button --name "保存更改"`
   - `node $CTL wait --session $SESSION --text "每 30 分钟"`
   - `node $CTL click --session $SESSION --within "喝水提醒" --title "恢复内置事件默认设置"`
@@ -74,4 +75,8 @@ Preconditions:
 - The custom delete confirmation (`确认删除`) automatically resets after 3.5 seconds; run the two delete clicks consecutively.
 - Preset template buttons at the top share names with newly created events (e.g., `起身拉伸`). Always scope template clicks with `--within "常用提醒模板"` and event card actions with `--within "<event name>"`.
 - The enable switch uses an `sr-only` checkbox inside `<label>`; `sip-ctl.mjs click --selector "input[type=checkbox]"` automatically targets the visible enclosing `<label>`.
-- Strict fullscreen mode (`严格不可跳过模式`) is only shown in the modal when **both** `全屏遮罩提醒` and `时长倒计时` are selected.
+- The strict mode checkbox label is `严格不可跳过模式（泡泡队长督导）` and is only shown in the modal when **both** `全屏遮罩提醒` and `时长倒计时` are selected.
+- `全屏休息提前预告` (`previewSeconds`: `关闭预告` / `提前 15 秒` / `提前 30 秒` / `提前 60 秒`) is only shown when `全屏遮罩提醒`, `时长倒计时`, and `循环间隔` are all selected. Cards display `（无预告）` or `（预告N秒）` when non-default (`!== 30`).
+- Cards also display `离席中，返回后重新计时` when `rt.idle` is true and `非工作时段，已冻结` when `rt.workPaused` is true.
+- The modal footer button uses `type="button"` rather than form submit, bypassing native HTML5 `required` validation on `事件名称` (empty submits fall back to `自定义提醒`).
+- Imported custom characters appear after the 4 built-in characters in the `grid-cols-5` character picker (wrapping onto a second row) and join the `每次随机` pool when their `includeInAuto` flag is enabled.

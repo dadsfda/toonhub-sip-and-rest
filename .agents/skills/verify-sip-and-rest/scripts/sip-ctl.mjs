@@ -863,12 +863,30 @@ async function cmdFill(args) {
       el.scrollIntoView({ block: 'center', inline: 'center' });
       el.focus();
 
-      const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const proto =
+        el.tagName === 'TEXTAREA'
+          ? HTMLTextAreaElement.prototype
+          : el.tagName === 'SELECT'
+          ? HTMLSelectElement.prototype
+          : HTMLInputElement.prototype;
       const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      let targetValue = q.value;
+      if (el.tagName === 'SELECT') {
+        const opts = Array.from(el.options || []);
+        const byValue = opts.find((o) => o.value === q.value);
+        const byLabel = opts.find((o) => norm(o.textContent) === norm(q.value));
+        if (!byValue && !byLabel) {
+          return {
+            found: false,
+            reason: 'No matching <option> found for value ' + JSON.stringify(q.value),
+          };
+        }
+        targetValue = (byValue || byLabel).value;
+      }
       if (setter) {
-        setter.call(el, q.value);
+        setter.call(el, targetValue);
       } else {
-        el.value = q.value;
+        el.value = targetValue;
       }
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
@@ -876,7 +894,7 @@ async function cmdFill(args) {
       return {
         found: true,
         tag: el.tagName.toLowerCase(),
-        type: el.getAttribute('type') || 'text',
+        type: el.getAttribute('type') || (el.tagName === 'SELECT' ? 'select' : 'text'),
         value: el.value,
       };
     })()`);
@@ -969,7 +987,16 @@ async function cmdInspectState(args) {
   });
 
   const dataFile = path.join(session.userDataDir, 'sip-and-rest-data.json');
-  const v1BackupFile = path.join(session.userDataDir, 'sip-and-rest-data.v1.bak.json');
+  const legacyV1BackupFile = path.join(session.userDataDir, 'sip-and-rest-data.v1.bak.json');
+  const migrationBackups = fs.existsSync(session.userDataDir)
+    ? fs
+        .readdirSync(session.userDataDir)
+        .filter((name) => /^sip-and-rest-data\.json\.v\d+-.*\.bak$/.test(name))
+        .sort()
+    : [];
+  const hasLegacyV1Backup = fs.existsSync(legacyV1BackupFile);
+  const v1BackupExists =
+    hasLegacyV1Backup || migrationBackups.some((name) => name.startsWith('sip-and-rest-data.json.v1-'));
   let diskData = null;
   if (fs.existsSync(dataFile)) {
     diskData = JSON.parse(fs.readFileSync(dataFile, 'utf-8'));
@@ -980,7 +1007,9 @@ async function cmdInspectState(args) {
     userDataDir: session.userDataDir,
     dataFile,
     dataFileExists: fs.existsSync(dataFile),
-    v1BackupExists: fs.existsSync(v1BackupFile),
+    migrationBackups,
+    migrationBackupExists: migrationBackups.length > 0 || hasLegacyV1Backup,
+    v1BackupExists,
     liveState,
     diskData,
   };
@@ -992,6 +1021,8 @@ async function cmdInspectState(args) {
     ok({
       outPath,
       dataFileExists: snapshot.dataFileExists,
+      migrationBackupExists: snapshot.migrationBackupExists,
+      migrationBackups: snapshot.migrationBackups,
       v1BackupExists: snapshot.v1BackupExists,
       liveEventsCount: liveState?.events?.length ?? 0,
       liveLogsCount: liveState?.eventLogs?.length ?? 0,

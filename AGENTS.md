@@ -6,7 +6,7 @@
 
 - `electron/main.ts` 是 Electron 主进程入口，负责窗口管理、1 秒调度循环、FIFO 弹窗队列、全屏遮罩、系统托盘菜单、自动更新和 IPC 处理。
 - `electron/preload.ts` 通过 `contextBridge` 向渲染进程暴露 `window.sipApi`。
-- `electron/store.ts` 读写 `%APPDATA%/toonhub-sip-and-rest/sip-and-rest-data.json`，管理 `schemaVersion: 3` 持久化和 v1、v2 数据的备份迁移。
+- `electron/store.ts` 读写 `%APPDATA%/toonhub-sip-and-rest/sip-and-rest-data.json`，管理 `schemaVersion: 4` 持久化和 v1、v2、v3 数据的备份迁移。
 - `shared/types.ts`、`shared/characters.ts` 和 `shared/events.ts` 定义主进程与渲染进程共用的类型、4 位 3D 角色资料、内置事件、预设模板和调度计算函数。
 - `src/` 是渲染进程代码，通过 URL hash 区分 `#main`、`#toast` 和 `#overlay` 三个窗口视图。
 - `public/figurines/` 存放 4 张 3D 角色 WebP 图片。

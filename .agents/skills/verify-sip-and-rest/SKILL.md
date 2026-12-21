@@ -14,8 +14,8 @@ Read the maintained feature map in [`features/README.md`](./features/README.md) 
 - **Primary surface:** Windows Electron 33 desktop application (`dist-electron/main.cjs`, `dist-electron/preload.cjs`, `dist/index.html`) serving three hash-routed windows:
   - `#main` — main companion window (`今日陪伴`, `提醒事件`, `健康看板`, `设置`)
   - `#toast` — frameless always-on-top bottom-right popup window
-  - `#overlay` — fullscreen rest/focus overlay window (supports strict non-skippable mode)
-- **Secondary surfaces:** Windows system tray menu (`Tray`) and local JSON persistence (`sip-and-rest-data.json`, `schemaVersion: 2`).
+  - `#overlay` — fullscreen rest/focus overlay window (supports strict non-skippable mode; secondary monitors load read-only `#overlay-mirror` when `overlayScope` is `all`)
+- **Secondary surfaces:** Windows system tray menu (`Tray`), `sip-asset://character/...` custom character images, and local JSON persistence (`sip-and-rest-data.json`, `schemaVersion: 4`).
 - **Side-by-side isolation:** `electron/main.ts` calls `app.requestSingleInstanceLock()`, which locks on Chromium's `userData` directory. Passing `--user-data-dir=<disposable-dir>` and a dedicated `--remote-debugging-port=<port>` gives each verification run its own single-instance lock and its own `sip-and-rest-data.json`. It will **never** touch `%APPDATA%\toonhub-sip-and-rest\sip-and-rest-data.json` or an already-running user instance.
 - **Refuse double-driving:** Never attach to an Electron process that was not started by your current verification run's `launch` command.
 
@@ -33,10 +33,10 @@ $EVIDENCE = $launch.evidenceDir
 - **What `launch` does:**
   1. Verifies `dist/index.html`, `dist-electron/main.cjs`, and `dist-electron/preload.cjs` exist.
   2. Allocates a free localhost CDP port and creates a disposable profile at `%TEMP%\verify-sip-and-rest\sessions\<run-id>\user-data`.
-  3. Optionally copies `--seed <path-to-json>` into `user-data\sip-and-rest-data.json` **before** Electron starts (use this to test v1-to-v2 migration or pre-populated dashboard history).
+  3. Optionally copies `--seed <path-to-json>` into `user-data\sip-and-rest-data.json` **before** Electron starts (use this to test v1/v2/v3-to-v4 migration or pre-populated dashboard history).
   4. Spawns `node_modules\electron\dist\electron.exe . --remote-debugging-port=<port> --user-data-dir=<userDataDir>`.
   5. Waits up to 20 s for **usable readiness** (not just an open TCP port): `#main` is attached, `window.sipApi.getState()` resolves with at least the two built-in events (`builtin-water`, `builtin-break`), and the React navigation bar (`今日陪伴`, `提醒事件`) is rendered.
-  6. Writes session metadata (`pid`, `port`, `userDataDir`, `evidenceDir`, `buildMtimeMs`) to `sessionPath` and prints JSON to stdout. If readiness fails, `launch` automatically cleans up the spawned PID and scratch directory before exiting non-zero.
+  - Note: Some automated Windows shell runners terminate detached child processes when a command exits. If `doctor` reports `pidAlive: false` in the next command, run `launch` → `doctor` → drive → `cleanup` inside a single PowerShell script invocation (`try { ... } finally { node $CTL cleanup --session $SESSION }`).
 
 ## Doctor
 
@@ -67,7 +67,7 @@ Common real handles from this repo:
 - **Home companion (`今日陪伴`):**
   - Primary check-in CTA (for focused water event): `click --session $SESSION --role button --name "喝了一杯 +1"`
   - Undo last check-in today: `click --session $SESSION --role button --name "撤销"`
-  - Global pause/resume: `click --session $SESSION --role button --name "暂停全部"` / `--name "已暂停"`
+  - Global pause/resume: `click --session $SESSION --role button --name "暂停全部"` / `--name "已手动暂停"` (shows dynamic `state.pauseLabel` and is disabled for system/DND-only pauses)
   - Focus a dock card: `click --session $SESSION --text "护眼休息"`
   - Quick action inside a specific dock card: `click --session $SESSION --within "喝水提醒" --text "+1" --exact`
 - **Reminder events workshop (`提醒事件`):**
@@ -91,9 +91,10 @@ Common real handles from this repo:
   2. **Capture action AND resulting state:** Save a before/after snapshot (`snapshot --out ...`) or state dump alongside PNG screenshots (`screenshot --out ...`) of each involved window (`#main`, `#toast`, `#overlay`).
   3. **Verify persistence side effects:** After any mutation (check-in, event create/edit/delete, settings change, v1 migration), run `inspect-state --out ...` and verify the change was written to `sip-and-rest-data.json` on disk — not only updated in React memory.
   4. **Honest boundaries:**
-     - Native OS file dialogs (`导出 JSON 备份` → `dialog.showSaveDialog`) and Windows system tray context menu clicks cannot be driven via CDP; report them as unverified by CDP rather than claiming coverage via another path.
+     - Native OS file dialogs (`导出 JSON 备份` → `dialog.showSaveDialog`, custom character pose import → `dialog.showOpenDialog`) and Windows system tray context menu clicks cannot be driven via CDP; report them as unverified by CDP rather than claiming coverage via another path.
      - Unpackaged local runs always have `app.isPackaged === false`, so `检查更新` deterministically returns the local-dev info message without hitting GitHub Releases. Verify that exact message, and do not claim live GitHub auto-update installation was tested.
      - `开机自动启动` writes a Windows Registry Run entry (`app.setLoginItemSettings`). Avoid leaving it enabled; if exercised, toggle it back OFF before cleanup.
+     - `跟随 Windows 系统勿扰` spawns a persistent hidden `powershell.exe` worker polling Windows Focus Assist every 20 s while enabled; toggle it back OFF before cleanup.
 
 ## Cleanup
 
@@ -120,8 +121,8 @@ All driving is performed by [`scripts/sip-ctl.mjs`](./scripts/sip-ctl.mjs) (zero
 | `snapshot` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs snapshot --session <file> [--target main\|toast\|overlay] [--out <file>]` | Capture CDP accessibility tree + visible text |
 | `screenshot` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs screenshot --session <file> [--target main\|toast\|overlay] --out <file>` | Capture PNG screenshot of the target window |
 | `click` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs click --session <file> [--target ...] (--text \| --title \| --role + --name \| --selector) [--within <text>] [--exact] [--index <n>]` | Click a visible element with real CDP mouse events (handles `sr-only` switches via `<label>`) |
-| `fill` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs fill --session <file> [--target ...] (--label \| --placeholder \| --selector) --value <str> [--index <n>]` | Set input/textarea value and fire React `input`/`change` events |
+| `fill` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs fill --session <file> [--target ...] (--label \| --placeholder \| --selector) --value <str> [--index <n>]` | Set input/textarea/select value (matches option value or label for `<select>`) and fire React `input`/`change` events |
 | `press` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs press --session <file> [--target ...] --key <KeyName>` | Dispatch keyboard event (`Enter`, `Escape`, `Tab`, `Space`) |
 | `wait` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs wait --session <file> [--target ...] (--text <str> \| --gone <str> \| --window toast\|overlay) [--timeout <ms>]` | Poll cleanly for text/window readiness without fixed sleeps |
-| `inspect-state` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs inspect-state --session <file> [--out <file>]` | Read-only dump of live `RuntimeState` and on-disk `sip-and-rest-data.json` (+ v1 backup status) |
+| `inspect-state` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs inspect-state --session <file> [--out <file>]` | Read-only dump of live `RuntimeState` and on-disk `sip-and-rest-data.json` (+ `migrationBackups` / `migrationBackupExists` / `v1BackupExists`) |
 | `cleanup` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs cleanup --session <file>` | Terminate only spawned PID tree, delete scratch profile, keep evidence intact |

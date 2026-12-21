@@ -40,8 +40,8 @@ Keep implementation internals out of the map. Name only user paths, stable handl
 
 ## Features
 
-- [Home Companion & Quick Check-in](./home-checkin.md) covers `今日陪伴` focused-event switching, `+1` check-in from Hero CTA and dock cards, undo, timer reset, global pause/resume, and disk persistence.
-- [Reminder Events Workshop](./custom-events.md) covers `提醒事件` blank & preset creation, interval and daily schedules, check-in vs timed modes, per-event 3D character selection, editing, reordering, pinning, enable toggle, custom deletion, and built-in reset protection.
-- [Toast Popup & Fullscreen Overlay Reminders](./toast-and-overlay.md) covers `#toast` and `#overlay` preview/triggering, check-in/start/complete/snooze/dismiss actions, strict fullscreen mode, and toast queue resolution.
-- [Health Data Dashboard](./health-dashboard.md) covers `健康看板` 7-day/30-day range toggle, overview vs single-event filtering, KPI cards, breakdown click-through, and timeline log deletion.
-- [Settings, Persistence & v1 Migration](./settings-and-persistence.md) covers `设置` toggles, two-step clear history, local dev update check, restart persistence, and automatic v1-to-v2 data migration with backup.
+- [Home Companion & Quick Check-in](./home-checkin.md) covers `今日陪伴` focused-event switching, pose images & 4.5s celebration feedback, urgent (`即将到点`) highlights, `+1` check-in from Hero CTA and dock cards, undo, timer reset, global pause/resume (`已手动暂停` / dynamic `pauseLabel`), work-hours/idle indicators, and disk persistence.
+- [Reminder Events Workshop](./custom-events.md) covers `提醒事件` blank & preset creation, interval and daily schedules, check-in vs timed modes, `snoozeLimit` & `previewSeconds`, per-event built-in/custom character selection or `auto`, editing, reordering, pinning, enable toggle, custom deletion, and built-in reset protection.
+- [Toast Popup & Fullscreen Overlay Reminders](./toast-and-overlay.md) covers `#toast` (active, pre-alert `preview`, and 700 ms `feedback` phases), `#overlay` (timed & non-timed) and `#overlay-mirror`, check-in/start/complete/snooze/dismiss actions, `snoozeLimit`, strict fullscreen mode, and toast queue resolution.
+- [Health Data Dashboard](./health-dashboard.md) covers `健康看板` 7-day/30-day range toggle, overview vs single-event filtering, KPI cards, breakdown click-through, `里程碑徽章` (5 global derived badges), and timeline log deletion.
+- [Settings, Persistence & Migrations](./settings-and-persistence.md) covers `设置` smart-reminder/work-hours/custom-character/tray sections, two-step clear history, local dev update check, restart persistence, and automatic v1/v2/v3-to-v4 data migration with backup.

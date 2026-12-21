@@ -1,20 +1,21 @@
 # Toast Popup & Fullscreen Overlay Reminders
 
-Toast (`#toast`) and Fullscreen Overlay (`#overlay`) are the secondary Electron windows that deliver reminders: `#toast` floats non-intrusively at the bottom-right with check-in, start, complete, snooze, and dismiss actions; `#overlay` takes over fullscreen with a live countdown, snooze/skip buttons, or a strict non-skippable mode with the emergency escape shortcut `Ctrl+Shift+Alt+E`.
+Toast (`#toast`) and Fullscreen Overlay (`#overlay`, plus read-only secondary-monitor `#overlay-mirror`) are the secondary Electron windows that deliver reminders: `#toast` floats non-intrusively on the configured display (`primary` / `cursor` / `display`) with active reminder, pre-alert `preview`, and 700 ms `feedback` states; `#overlay` takes over fullscreen with a live countdown (or `TIME UP!` for non-timed events), snooze/skip/dismiss buttons, or a strict non-skippable mode with the emergency escape shortcut `Ctrl+Shift+Alt+E`.
 
 ## Sub-features
 
-- `toast-preview-checkin` opens `#toast` for a check-in event (`喝水提醒`), displays the 3D figurine and prompt, records `+1` when clicked, and closes the toast.
-- `toast-snooze-dismiss` snoozes a toast (updating countdown to `推迟中` / snooze duration) or dismisses it (recording a `skipped` log for timed events).
-- `toast-timed-actions` shows `开始休息`, `已完成`, and `5分钟后` on a timed event toast (`护眼休息`) and resolves appropriately.
-- `overlay-open-and-skip` opens `#overlay` for a timed event, displays the live countdown (`MM:SS`), and exits cleanly via `跳过本次` (recording a `skipped` log) or `推迟 5 分钟`.
-- `overlay-strict-mode` hides skip and snooze buttons when an overlay + timed event has `严格不可跳过模式` enabled and shows the `Ctrl + Shift + Alt + E` escape hint.
+- `toast-preview-checkin` opens `#toast` for a check-in event (`喝水提醒`), displays the character pose and prompt, records `+1` when clicked, shows a 700 ms `feedback` view (`role="status"`), and then hides the toast.
+- `toast-snooze-dismiss` snoozes a toast (for `interval` events resets `remainingSec` to `snoozeMinutes * 60` without `推迟中`; for `daily` events sets `snoozedUntil` and shows `推迟中`) or dismisses it (recording a `skipped` log only for timed events), respecting `snoozeLimit`.
+- `toast-timed-actions` shows `开始休息`, `已完成`, and `5分钟后` (when `canSnooze`) on a timed event toast (`护眼休息`) and resolves appropriately.
+- `toast-prealert-preview` displays the pre-alert countdown (`还有 N 秒进入全屏休息`, `立即休息`, `推迟 N 分钟`) for `interval` + `overlay` + `timed` events with `previewSeconds > 0`.
+- `overlay-open-and-skip` opens `#overlay` for a timed event (`MM:SS`, `跳过本次` logs `skipped`, `推迟 N 分钟` when `canSnooze`) or a non-timed event (`TIME UP!`, primary action, `忽略关闭` without `skipped` log). Multi-monitor `overlayScope: 'all'` opens read-only `#overlay-mirror` on secondary screens.
+- `overlay-strict-mode` hides skip and snooze buttons when an overlay + timed event has `严格不可跳过模式` enabled and shows `已开启严格模式，倒计时归零后自动解除遮罩` plus the `Ctrl + Shift + Alt + E` escape hint.
 
 ## How to get to it (user POV)
 
 - Click `预览` on any event card in `提醒事件` (opens `#toast` for `轻弹窗` events, or `#overlay` for `全屏遮罩` events).
-- Click `开始休息` (or `+开始` on any timed event dock card) in `今日陪伴` to immediately open `#overlay`.
-- Wait for an interval or daily fixed-time schedule to fire automatically (or start Electron with `--test-water` / `--test-break` CLI flags).
+- Click `开始休息` (or `开始` on any timed event dock card) in `今日陪伴` to immediately open `#overlay`.
+- Wait for an interval or daily fixed-time schedule to fire automatically (or start Electron with `--test-water` / `--test-break` CLI flags — note these pass `manual = false` and are suppressed when paused or DND is active, unlike `预览` / `开始` which bypass user pause and DND).
 
 ## Driving it with sip-ctl
 
@@ -32,13 +33,14 @@ Preconditions:
   - `node $CTL snapshot --session $SESSION --target toast --out "$EVIDENCE\toast-and-overlay\01-toast-water.aria.txt"`
   - `node $CTL screenshot --session $SESSION --target toast --out "$EVIDENCE\toast-and-overlay\01-toast-water.png"`
   - `node $CTL click --session $SESSION --target toast --role button --name "喝了一杯 +1"`
+  - (Optional) capture the transient ~700 ms feedback state (`今日已完成 1 杯`) immediately before it auto-hides, then wait ~900 ms before inspecting idle state.
   - `node $CTL inspect-state --session $SESSION --out "$EVIDENCE\toast-and-overlay\02-after-toast-checkin.state.json"`
   `liveState.activeToast` becomes `null` and `diskData.eventLogs` has `1` completed `builtin-water` log.
 - **Preview timed toast and test snooze.** Click `预览` on `护眼休息`, then click `5分钟后` inside `#toast`:
   - `node $CTL click --session $SESSION --within "护眼休息" --text "预览"`
   - `node $CTL wait --session $SESSION --target toast --text "开始休息"`
   - `node $CTL click --session $SESSION --target toast --text "5分钟后"`
-  `liveState.activeToast` becomes `null` and `builtin-break` remaining time resets to ~300 seconds.
+  `liveState.activeToast` becomes `null` and `liveState.eventRuntime["builtin-break"].remainingSec` resets to `<= 300` (with `snoozedUntil: null`, no `推迟中` label for interval events).
 - **Open fullscreen overlay (`#overlay`) and skip.** Switch to `今日陪伴`, click `开始` on `护眼休息`, capture `#overlay`, and click `跳过本次`:
   - `node $CTL click --session $SESSION --role button --name "今日陪伴"`
   - `node $CTL click --session $SESSION --within "护眼休息" --text "开始" --exact`
@@ -53,6 +55,8 @@ Preconditions:
 
 ## Gotchas
 
-- Once `#toast` or `#overlay` has been opened once in a session, closing it **hides** the BrowserWindow (`hide()`) instead of destroying it, so `targets` continues listing `toast` or `overlay` even when hidden! Always confirm active visibility via `inspect-state` (`liveState.activeToast !== null` or `liveState.overlay.active === true`), not merely target presence.
+- Once `#toast` or `#overlay` has been opened once in a session, closing it **hides** the BrowserWindow (`hide()`) instead of destroying it, so `targets` continues listing `toast` or `overlay` even when hidden! Always confirm active visibility via `inspect-state` (`liveState.activeToast !== null`, `liveState.preview !== null`, `liveState.feedback !== null`, or `liveState.overlay.active === true`), not merely target presence.
+- `#toast` has no auto-dismiss timer while waiting for user action, and after resolving (when the FIFO queue is empty and not paused) it stays open for **700 ms** showing the `feedback` reaction pose and quote before hiding.
+- When `presentation.snoozeLimit` (`1` / `2` / `3`) is exhausted for the current reminder round, `canSnooze` becomes `false` and the snooze button is hidden across `preview`, `toast`, and non-strict `overlay`.
 - Opening a strict-mode fullscreen overlay sets `closable: false` and `alwaysOnTop: true` (`screen-saver` level). CDP `press` only sends keys to the focused webContents, not Electron's OS-level `globalShortcut` (`Ctrl+Shift+Alt+E`). Either press `Ctrl+Shift+Alt+E` physically on the desktop or run `sip-ctl.mjs cleanup --session $SESSION` to terminate the isolated process.
-- When `visual.characterId` is `auto`, each trigger rolls a random character different from the previous roll; assert the event name/prompt and valid character badge rather than assuming a fixed character name.
+- When `visual.characterId` is `auto`, each trigger rolls a random character different from the previous roll across the 4 built-ins plus any custom characters with `includeInAuto: true`; assert the event name/prompt and valid character badge rather than assuming a fixed character name.
