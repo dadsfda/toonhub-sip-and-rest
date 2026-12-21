@@ -1,4 +1,26 @@
-import { CharacterId, CharacterProfile } from './types';
+import {
+  BuiltInCharacterId,
+  CharacterId,
+  CharacterPose,
+  CharacterProfile,
+  CustomCharacterMeta,
+} from './types';
+
+export const CHARACTER_POSES: CharacterPose[] = [
+  'idle',
+  'drinking',
+  'resting',
+  'celebrate',
+  'waving',
+];
+
+export const POSE_LABELS: Record<CharacterPose, string> = {
+  idle: '待机',
+  drinking: '喝水',
+  resting: '休息',
+  celebrate: '庆祝',
+  waving: '挥手',
+};
 
 export const CHARACTERS: CharacterProfile[] = [
   {
@@ -9,6 +31,13 @@ export const CHARACTERS: CharacterProfile[] = [
     channel: 'CHANNEL 001',
     signal: 'ORANGE SIGNAL',
     src: './figurines/figurine-1.webp',
+    poses: {
+      idle: './figurines/bubble-chief/idle.webp',
+      drinking: './figurines/bubble-chief/drinking.webp',
+      resting: './figurines/bubble-chief/resting.webp',
+      celebrate: './figurines/bubble-chief/celebrate.webp',
+      waving: './figurines/bubble-chief/waving.webp',
+    },
     bg: '#F4845F',
     bgDeep: '#D9643F',
     panel: '#F79B7F',
@@ -28,6 +57,13 @@ export const CHARACTERS: CharacterProfile[] = [
     channel: 'CHANNEL 002',
     signal: 'MINT SIGNAL',
     src: './figurines/figurine-2.webp',
+    poses: {
+      idle: './figurines/mint-scout/idle.webp',
+      drinking: './figurines/mint-scout/drinking.webp',
+      resting: './figurines/mint-scout/resting.webp',
+      celebrate: './figurines/mint-scout/celebrate.webp',
+      waving: './figurines/mint-scout/waving.webp',
+    },
     bg: '#6BBF7A',
     bgDeep: '#4B9B5B',
     panel: '#85CC92',
@@ -47,6 +83,13 @@ export const CHARACTERS: CharacterProfile[] = [
     channel: 'CHANNEL 003',
     signal: 'PINK SIGNAL',
     src: './figurines/figurine-3.webp',
+    poses: {
+      idle: './figurines/pink-signal/idle.webp',
+      drinking: './figurines/pink-signal/drinking.webp',
+      resting: './figurines/pink-signal/resting.webp',
+      celebrate: './figurines/pink-signal/celebrate.webp',
+      waving: './figurines/pink-signal/waving.webp',
+    },
     bg: '#E882B4',
     bgDeep: '#C95E93',
     panel: '#ED9DC4',
@@ -66,6 +109,13 @@ export const CHARACTERS: CharacterProfile[] = [
     channel: 'CHANNEL 004',
     signal: 'SKY SIGNAL',
     src: './figurines/figurine-4.webp',
+    poses: {
+      idle: './figurines/sky-runner/idle.webp',
+      drinking: './figurines/sky-runner/drinking.webp',
+      resting: './figurines/sky-runner/resting.webp',
+      celebrate: './figurines/sky-runner/celebrate.webp',
+      waving: './figurines/sky-runner/waving.webp',
+    },
     bg: '#6EB5FF',
     bgDeep: '#448EE0',
     panel: '#8DC4FF',
@@ -79,14 +129,92 @@ export const CHARACTERS: CharacterProfile[] = [
   },
 ];
 
-export const CHARACTER_MAP: Record<CharacterId, CharacterProfile> = CHARACTERS.reduce(
+export const CHARACTER_MAP: Record<BuiltInCharacterId, CharacterProfile> = CHARACTERS.reduce(
   (acc, c) => {
-    acc[c.id] = c;
+    acc[c.id as BuiltInCharacterId] = c;
     return acc;
   },
-  {} as Record<CharacterId, CharacterProfile>
+  {} as Record<BuiltInCharacterId, CharacterProfile>
 );
 
-export function getCharacterById(id: CharacterId): CharacterProfile {
-  return CHARACTER_MAP[id] ?? CHARACTERS[0];
+export function isBuiltInCharacterId(id: string): id is BuiltInCharacterId {
+  return id in CHARACTER_MAP;
+}
+
+export function buildCustomAssetUrl(characterId: string, filename: string): string {
+  return `sip-asset://character/${encodeURIComponent(characterId)}/${encodeURIComponent(filename)}`;
+}
+
+export function deriveThemeColors(hex: string): {
+  bg: string;
+  bgDeep: string;
+  panel: string;
+  accent: string;
+} {
+  const valid = /^#[0-9a-fA-F]{6}$/.test(hex) ? hex : '#6EB5FF';
+  const r = parseInt(valid.slice(1, 3), 16);
+  const g = parseInt(valid.slice(3, 5), 16);
+  const b = parseInt(valid.slice(5, 7), 16);
+  const toHex = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
+  const darken = (f: number) => `#${toHex(r * f)}${toHex(g * f)}${toHex(b * f)}`;
+  const lighten = (f: number) =>
+    `#${toHex(r + (255 - r) * f)}${toHex(g + (255 - g) * f)}${toHex(b + (255 - b) * f)}`;
+  return {
+    bg: valid.toUpperCase(),
+    bgDeep: darken(0.76).toUpperCase(),
+    panel: lighten(0.22).toUpperCase(),
+    accent: lighten(0.88).toUpperCase(),
+  };
+}
+
+export function buildCustomCharacterProfile(meta: CustomCharacterMeta): CharacterProfile {
+  const poses: Partial<Record<CharacterPose, string>> = {};
+  for (const pose of CHARACTER_POSES) {
+    const file = meta.poses[pose];
+    if (file) poses[pose] = buildCustomAssetUrl(meta.id, file);
+  }
+  const idleSrc = poses.idle ?? Object.values(poses)[0] ?? CHARACTERS[0].src;
+  return {
+    id: meta.id,
+    name: meta.name || meta.zhName,
+    zhName: meta.zhName,
+    code: 'CUSTOM',
+    channel: 'CUSTOM CHANNEL',
+    signal: 'CUSTOM SIGNAL',
+    src: idleSrc,
+    poses,
+    isCustom: true,
+    bg: meta.bg,
+    bgDeep: meta.bgDeep,
+    panel: meta.panel,
+    accent: meta.accent,
+    roleTag: '自定义陪伴搭档',
+    focusQuote: '今天也陪你保持好节奏！',
+    waterQuote: '记得喝一口水，照顾好自己~',
+    breakQuote: '忙了一阵子，歇一会儿放松一下吧！',
+    celebrateQuote: '太棒啦，又完成一次打卡！',
+    strictQuote: '现在是专注休息时间，倒计时结束见~',
+  };
+}
+
+export function getAllCharacterProfiles(customCharacters: CustomCharacterMeta[] = []): CharacterProfile[] {
+  return [...CHARACTERS, ...customCharacters.map(buildCustomCharacterProfile)];
+}
+
+export function getCharacterById(
+  id: CharacterId,
+  customCharacters: CustomCharacterMeta[] = []
+): CharacterProfile {
+  if (isBuiltInCharacterId(id)) {
+    return CHARACTER_MAP[id];
+  }
+  const custom = customCharacters.find((c) => c.id === id);
+  if (custom) {
+    return buildCustomCharacterProfile(custom);
+  }
+  return CHARACTERS[0];
+}
+
+export function getCharacterPoseSrc(character: CharacterProfile, pose: CharacterPose): string {
+  return character.poses?.[pose] ?? character.src;
 }

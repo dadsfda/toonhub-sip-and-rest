@@ -3,13 +3,17 @@ import {
   ArrowDownToLine,
   ArrowRight,
   Bell,
+  Clock,
   Download,
   Monitor,
+  Plus,
   RefreshCw,
   Trash2,
 } from 'lucide-react';
-import { AppSettings, RuntimeState } from '../../shared/types';
+import { WEEKDAY_LABELS, WORK_WEEKDAYS } from '../../shared/events';
+import { AppSettings, DEFAULT_WORK_HOURS, RuntimeState, WorkHoursRule } from '../../shared/types';
 import { ActiveHeroContext } from '../utils/stats';
+import { CustomCharacterSection } from './CustomCharacterSection';
 
 interface SettingsViewProps {
   state: RuntimeState;
@@ -19,6 +23,9 @@ interface SettingsViewProps {
 
 export const SettingsView: React.FC<SettingsViewProps> = ({ state, hero, onOpenEvents }) => {
   const s = state.settings;
+  const workHours = Array.isArray(s.workHours) ? s.workHours : [];
+  const displays = Array.isArray(state.displays) ? state.displays : [];
+  const customCharacters = Array.isArray(state.customCharacters) ? state.customCharacters : [];
   const [confirmClear, setConfirmClear] = useState(false);
   const [exportTip, setExportTip] = useState('');
 
@@ -26,6 +33,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ state, hero, onOpenE
 
   const update = (partial: Partial<AppSettings>) => {
     window.sipApi.updateSettings(partial);
+  };
+
+  const updateWorkRule = (index: number, patch: Partial<WorkHoursRule>) => {
+    const next = workHours.map((r, i) => (i === index ? { ...r, ...patch } : r));
+    update({ workHours: next });
+  };
+
+  const toggleRuleWeekday = (index: number, day: number) => {
+    const cur = workHours[index]?.weekdays ?? [];
+    const nextDays = cur.includes(day)
+      ? cur.filter((d) => d !== day)
+      : [...cur, day].sort();
+    if (!nextDays.length) return;
+    updateWorkRule(index, { weekdays: nextDays });
+  };
+
+  const addWorkRule = () => {
+    update({
+      workHours: [
+        ...workHours,
+        { weekdays: [...WORK_WEEKDAYS], start: '09:00', end: '18:00' },
+      ],
+    });
+  };
+
+  const removeWorkRule = (index: number) => {
+    update({ workHours: workHours.filter((_, i) => i !== index) });
   };
 
   const handleExport = async () => {
@@ -61,6 +95,210 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ state, hero, onOpenE
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <section className="lg:col-span-2 rounded-3xl bg-black/20 border border-white/20 p-5 space-y-4">
+          <h3 className="text-sm font-extrabold flex items-center gap-2">
+            <Monitor className="w-4 h-4 text-emerald-200" />智能提醒
+          </h3>
+          <div className="grid gap-3 lg:grid-cols-2">
+            <div className="rounded-2xl bg-black/15 p-3.5 space-y-2">
+              <label className="flex items-center justify-between gap-2 text-xs font-bold">
+                离开电脑后重新计算休息时间
+                <input type="checkbox" className="w-4 h-4 accent-white cursor-pointer"
+                  checked={s.idleBreakEnabled} onChange={e => update({ idleBreakEnabled: e.target.checked })} />
+              </label>
+              {s.idleBreakEnabled && (
+                <label className="flex items-center gap-2 text-xs">
+                  连续无操作
+                  <input type="number" min={1} max={60} step={1} key={s.idleBreakMinutes}
+                    defaultValue={s.idleBreakMinutes}
+                    className="w-16 rounded-lg bg-white/15 border border-white/20 px-2 py-1"
+                    onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+                    onBlur={e => {
+                      const v = e.target.valueAsNumber;
+                      const minutes = Number.isFinite(v) ? Math.min(60, Math.max(1, Math.round(v))) : s.idleBreakMinutes;
+                      e.target.value = String(minutes);
+                      if (minutes !== s.idleBreakMinutes) update({ idleBreakMinutes: minutes });
+                    }} />
+                  分钟后视为离席
+                </label>
+              )}
+              <p className="text-[11px] text-white/80 leading-relaxed">
+                仅重算内置护眼休息的间隔，不自动打卡。阅读或看视频时也可能被判定为离席。
+              </p>
+            </div>
+            <div className="rounded-2xl bg-black/15 p-3.5 space-y-2">
+              <label className="flex items-center justify-between gap-2 text-xs font-bold">
+                弹窗和预告位置
+                <select value={s.toastPlacement} className="rounded-lg bg-white px-2 py-1.5 text-slate-800"
+                  onChange={e => {
+                    const val = e.target.value;
+                    if (val === 'cursor' || val === 'display') {
+                      update({
+                        toastPlacement: val,
+                        ...(val === 'display' && (s.toastDisplayId === null || s.toastDisplayId === undefined) && displays[0]
+                          ? { toastDisplayId: displays[0].id }
+                          : {}),
+                      });
+                    } else {
+                      update({ toastPlacement: 'primary' });
+                    }
+                  }}>
+                  <option value="primary">主屏</option>
+                  <option value="cursor">鼠标所在屏幕</option>
+                  <option value="display">指定显示器</option>
+                </select>
+              </label>
+              {s.toastPlacement === 'display' && (
+                <label className="flex items-center justify-between gap-2 text-xs">
+                  目标屏幕
+                  <select
+                    value={s.toastDisplayId ?? ''}
+                    className="rounded-lg bg-white px-2 py-1 text-slate-800 max-w-[200px]"
+                    onChange={(e) => update({ toastDisplayId: Number(e.target.value) || null })}
+                  >
+                    {displays.map((d) => (
+                      <option key={d.id} value={d.id}>{d.label}</option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              <p className="text-[11px] text-white/80 leading-relaxed">
+                从下一条提醒开始生效。显示后弹窗固定在原处；指定屏幕断开时自动回退主屏。
+              </p>
+            </div>
+
+            <div className="rounded-2xl bg-black/15 p-3.5 space-y-2">
+              <label className="flex items-center justify-between gap-2 text-xs font-bold">
+                跟随 Windows 系统勿扰
+                <input type="checkbox" className="w-4 h-4 accent-white cursor-pointer"
+                  checked={Boolean(s.dndSyncEnabled)} onChange={e => update({ dndSyncEnabled: e.target.checked })} />
+              </label>
+              <p className="text-[11px] text-white/80 leading-relaxed">
+                检测到系统勿扰 / 专注模式开启时暂缓新提醒。不会解除你的手动暂停，也不中断已开始的严格遮罩。关闭时不常驻任何后台检测进程。
+              </p>
+            </div>
+
+            <div className="rounded-2xl bg-black/15 p-3.5 space-y-2">
+              <label className="flex items-center justify-between gap-2 text-xs font-bold">
+                全屏遮罩覆盖范围
+                <select value={s.overlayScope ?? 'primary'} className="rounded-lg bg-white px-2 py-1.5 text-slate-800"
+                  onChange={e => update({ overlayScope: e.target.value === 'all' ? 'all' : 'primary' })}>
+                  <option value="primary">仅主屏</option>
+                  <option value="all">覆盖所有屏幕</option>
+                </select>
+              </label>
+              <p className="text-[11px] text-white/80 leading-relaxed">
+                多屏模式下仅主操作屏显示操作按钮，副屏显示同步倒计时；紧急退出 Ctrl+Shift+Alt+E 同时关闭全部遮罩。
+              </p>
+            </div>
+          </div>
+          <p className="text-xs text-white/80">锁屏或休眠时自动暂停。右键托盘图标可定时暂停，完全退出应用后暂停失效。</p>
+        </section>
+
+        {/* Work & Lunch Hours */}
+        <section className="lg:col-span-2 rounded-3xl bg-black/20 border border-white/20 p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-extrabold flex items-center gap-2">
+                <Clock className="w-4 h-4 text-sky-200" />
+                工作与午休时段
+              </h3>
+              <p className="mt-1 text-[11px] text-white/75">
+                开启后仅在时段内推进<strong>间隔型提醒</strong>（如喝水、护眼休息），午休期间冻结剩余秒数；每日固定时间事件照常提醒。
+              </p>
+            </div>
+            <label className="inline-flex items-center gap-2 text-xs font-bold cursor-pointer">
+              <input
+                type="checkbox"
+                className="w-4 h-4 accent-white cursor-pointer"
+                checked={Boolean(s.workHoursEnabled)}
+                onChange={(e) => update({ workHoursEnabled: e.target.checked })}
+              />
+              启用时段限制
+            </label>
+          </div>
+
+          {Boolean(s.workHoursEnabled) && (
+            <div className="space-y-2.5 pt-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => update({ workHours: DEFAULT_WORK_HOURS.map((r) => ({ ...r, weekdays: [...r.weekdays] })) })}
+                  className="px-3 py-1 rounded-xl bg-white/15 hover:bg-white/25 text-[11px] font-bold transition"
+                >
+                  套用预设：工作日 09:00–12:00 / 13:30–18:00
+                </button>
+                <button
+                  type="button"
+                  onClick={addWorkRule}
+                  className="px-3 py-1 rounded-xl bg-white/20 hover:bg-white/30 text-[11px] font-bold inline-flex items-center gap-1 transition"
+                >
+                  <Plus className="w-3 h-3" /> 添加时段
+                </button>
+              </div>
+
+              {workHours.length === 0 && (
+                <p className="text-[11px] text-amber-200 font-semibold">
+                  当前未配置任何时段，所有间隔提醒将处于冻结状态。请添加时段或点击预设按钮。
+                </p>
+              )}
+
+              {workHours.map((rule, idx) => (
+                <div key={idx} className="rounded-2xl bg-black/15 p-3 flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {WEEKDAY_LABELS.map((w) => (
+                      <button
+                        key={w.value}
+                        type="button"
+                        onClick={() => toggleRuleWeekday(idx, w.value)}
+                        className={`w-6 h-6 rounded-lg text-[11px] font-bold transition ${
+                          rule.weekdays.includes(w.value)
+                            ? 'bg-white text-slate-900'
+                            : 'bg-white/10 text-white/65 hover:bg-white/20'
+                        }`}
+                      >
+                        {w.short}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-2 text-xs">
+                    <input
+                      type="time"
+                      value={rule.start}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        if (v && v < rule.end) updateWorkRule(idx, { start: v });
+                      }}
+                      className="rounded-lg bg-white text-slate-800 px-2 py-1 text-xs font-semibold"
+                    />
+                    <span>至</span>
+                    <input
+                      type="time"
+                      value={rule.end}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        if (v && v > rule.start) updateWorkRule(idx, { end: v });
+                      }}
+                      className="rounded-lg bg-white text-slate-800 px-2 py-1 text-xs font-semibold"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => removeWorkRule(idx)}
+                      title="删除此时段"
+                      className="p-1.5 rounded-lg bg-black/25 hover:bg-rose-500/70 transition"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Custom Character Workshop */}
+        <CustomCharacterSection customCharacters={customCharacters} />
+
         {/* Shortcut Card to Events Manager */}
         <section className="rounded-3xl bg-black/20 border border-white/20 backdrop-blur-md p-5 flex flex-col justify-between gap-4">
           <div>

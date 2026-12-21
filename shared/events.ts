@@ -1,13 +1,17 @@
-import { CHARACTERS, getCharacterById } from './characters';
+import { CHARACTERS, getAllCharacterProfiles, getCharacterById } from './characters';
 import {
   BUILTIN_BREAK_ID,
   BUILTIN_WATER_ID,
   CharacterId,
   CharacterProfile,
+  CustomCharacterMeta,
+  DEFAULT_WORK_HOURS,
   EventIconId,
+  PreviewSeconds,
   ReminderEvent,
   ReminderEventDraft,
   ScheduleConfig,
+  WorkHoursRule,
 } from './types';
 
 export const ALL_WEEKDAYS = [0, 1, 2, 3, 4, 5, 6];
@@ -60,6 +64,8 @@ export function createBuiltInWaterEvent(now = Date.now()): ReminderEvent {
       style: 'toast',
       strictMode: false,
       snoozeMinutes: 5,
+      snoozeLimit: null,
+      previewSeconds: 30,
     },
     visual: {
       icon: 'droplets',
@@ -95,6 +101,8 @@ export function createBuiltInBreakEvent(now = Date.now()): ReminderEvent {
       style: 'toast',
       strictMode: false,
       snoozeMinutes: 5,
+      snoozeLimit: null,
+      previewSeconds: 30,
     },
     visual: {
       icon: 'coffee',
@@ -137,6 +145,8 @@ export const EVENT_PRESET_TEMPLATES: EventPresetTemplate[] = [
         style: 'toast',
         strictMode: false,
         snoozeMinutes: 5,
+        snoozeLimit: null,
+        previewSeconds: 30,
       },
       visual: {
         icon: 'stretch',
@@ -165,6 +175,8 @@ export const EVENT_PRESET_TEMPLATES: EventPresetTemplate[] = [
         style: 'overlay',
         strictMode: false,
         snoozeMinutes: 5,
+        snoozeLimit: null,
+        previewSeconds: 30,
       },
       visual: {
         icon: 'eye',
@@ -196,6 +208,8 @@ export const EVENT_PRESET_TEMPLATES: EventPresetTemplate[] = [
         style: 'toast',
         strictMode: false,
         snoozeMinutes: 10,
+        snoozeLimit: null,
+        previewSeconds: 30,
       },
       visual: {
         icon: 'pill',
@@ -227,6 +241,8 @@ export const EVENT_PRESET_TEMPLATES: EventPresetTemplate[] = [
         style: 'toast',
         strictMode: false,
         snoozeMinutes: 10,
+        snoozeLimit: null,
+        previewSeconds: 30,
       },
       visual: {
         icon: 'clipboard',
@@ -258,6 +274,8 @@ export const EVENT_PRESET_TEMPLATES: EventPresetTemplate[] = [
         style: 'toast',
         strictMode: false,
         snoozeMinutes: 10,
+        snoozeLimit: null,
+        previewSeconds: 30,
       },
       visual: {
         icon: 'apple',
@@ -285,6 +303,79 @@ export function normalizeHHMM(raw: string): string | null {
     return null;
   }
   return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+export function normalizeSnoozeLimit(value: unknown): 1 | 2 | 3 | null {
+  return value === 1 || value === 2 || value === 3 ? value : null;
+}
+
+export function normalizePreviewSeconds(value: unknown): PreviewSeconds {
+  return value === 0 || value === 15 || value === 30 || value === 60 ? value : 30;
+}
+
+function hhmmToMinutes(hhmm: string): number {
+  const [h, m] = hhmm.split(':').map(Number);
+  return h * 60 + m;
+}
+
+export function normalizeWorkHours(raw: unknown): WorkHoursRule[] {
+  if (!Array.isArray(raw)) {
+    return DEFAULT_WORK_HOURS.map((r) => ({ ...r, weekdays: [...r.weekdays] }));
+  }
+  const rules: WorkHoursRule[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const start = typeof rec.start === 'string' ? normalizeHHMM(rec.start) : null;
+    const end = typeof rec.end === 'string' ? normalizeHHMM(rec.end) : null;
+    if (!start || !end || hhmmToMinutes(start) >= hhmmToMinutes(end)) continue;
+    const weekdays = Array.isArray(rec.weekdays)
+      ? Array.from(
+          new Set(
+            rec.weekdays.filter((d): d is number => Number.isInteger(d) && (d as number) >= 0 && (d as number) <= 6)
+          )
+        ).sort()
+      : [];
+    if (!weekdays.length) continue;
+    rules.push({ weekdays, start, end });
+  }
+  return rules
+    .slice(0, 12)
+    .sort((a, b) => hhmmToMinutes(a.start) - hhmmToMinutes(b.start) || hhmmToMinutes(a.end) - hhmmToMinutes(b.end));
+}
+
+export function isWithinWorkHours(now: Date, rules: WorkHoursRule[]): boolean {
+  if (!rules.length) return false;
+  const dow = now.getDay();
+  const minutes = now.getHours() * 60 + now.getMinutes();
+  return rules.some((rule) => {
+    if (!rule.weekdays.includes(dow)) return false;
+    const start = normalizeHHMM(rule.start);
+    const end = normalizeHHMM(rule.end);
+    if (!start || !end) return false;
+    return minutes >= hhmmToMinutes(start) && minutes < hhmmToMinutes(end);
+  });
+}
+
+export function nextWorkHoursStart(now: Date, rules: WorkHoursRule[]): Date | null {
+  if (!rules.length) return null;
+  let best: Date | null = null;
+  for (let offset = 0; offset < 8; offset++) {
+    const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset, 0, 0, 0, 0);
+    const dow = day.getDay();
+    for (const rule of rules) {
+      if (!rule.weekdays.includes(dow)) continue;
+      const start = normalizeHHMM(rule.start);
+      if (!start) continue;
+      const [hh, mm] = start.split(':').map(Number);
+      const candidate = new Date(day.getFullYear(), day.getMonth(), day.getDate(), hh, mm, 0, 0);
+      if (candidate.getTime() > now.getTime() && (!best || candidate.getTime() < best.getTime())) {
+        best = candidate;
+      }
+    }
+    if (best) return best;
+  }
+  return best;
 }
 
 export function sanitizeDraft(draft: ReminderEventDraft): ReminderEventDraft {
@@ -349,6 +440,8 @@ export function sanitizeDraft(draft: ReminderEventDraft): ReminderEventDraft {
       style,
       strictMode,
       snoozeMinutes,
+      snoozeLimit: normalizeSnoozeLimit(draft.presentation.snoozeLimit),
+      previewSeconds: normalizePreviewSeconds(draft.presentation.previewSeconds),
     },
     visual,
   };
@@ -436,23 +529,25 @@ export function computeNextDailyOccurrence(
 
 export function resolveEventCharacter(
   event: ReminderEvent | undefined,
-  rolledCharacterId?: CharacterId
+  rolledCharacterId?: CharacterId,
+  customCharacters: CustomCharacterMeta[] = []
 ): CharacterProfile {
   // 1. Respect the event's custom-assigned 3D character if set
   if (event && event.visual.characterId !== 'auto') {
-    return getCharacterById(event.visual.characterId);
+    return getCharacterById(event.visual.characterId, customCharacters);
   }
   // 2. For 'auto' (每次随机), use the rolled random character when a reminder triggers
   if (rolledCharacterId) {
-    return getCharacterById(rolledCharacterId);
+    return getCharacterById(rolledCharacterId, customCharacters);
   }
   if (!event) {
     return CHARACTERS[0];
   }
   // 3. Deterministic preview character for static stages/cards
-  if (event.id === BUILTIN_WATER_ID) return getCharacterById('sky-runner');
-  if (event.id === BUILTIN_BREAK_ID) return getCharacterById('pink-signal');
+  if (event.id === BUILTIN_WATER_ID) return getCharacterById('sky-runner', customCharacters);
+  if (event.id === BUILTIN_BREAK_ID) return getCharacterById('pink-signal', customCharacters);
+  const all = getAllCharacterProfiles(customCharacters);
   const hash = event.id.split('').reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
-  const idx = (event.order + hash) % CHARACTERS.length;
-  return CHARACTERS[idx] ?? CHARACTERS[0];
+  const idx = (event.order + hash) % all.length;
+  return all[idx] ?? CHARACTERS[0];
 }

@@ -1,18 +1,23 @@
 import React from 'react';
 import { CheckCircle2, Clock, Lock, SkipForward } from 'lucide-react';
-import { resolveEventCharacter } from '../../shared/events';
+import { getCharacterById } from '../../shared/characters';
+import { useReminderAction } from './useReminderAction';
 import { RuntimeState } from '../../shared/types';
 import { formatMMSS } from '../utils/stats';
 import { EventIcon } from './EventIcon';
+import { PoseImage } from './PoseImage';
 
 interface OverlayViewProps {
   state: RuntimeState;
+  mirror?: boolean;
 }
 
-export const OverlayView: React.FC<OverlayViewProps> = ({ state }) => {
+export const OverlayView: React.FC<OverlayViewProps> = ({ state, mirror = false }) => {
   const { eventId, remainingSec, totalSec, strictMode, characterId } = state.overlay;
   const event = eventId ? state.events.find((e) => e.id === eventId) : state.events[0];
-  const character = resolveEventCharacter(event, characterId);
+  const { act, busy, failed } = useReminderAction(state.overlay.displayId);
+  if (!state.overlay.active || !characterId) return null;
+  const character = getCharacterById(characterId, state.customCharacters);
   const isTimed = totalSec > 0;
   const snoozeMin = event?.presentation.snoozeMinutes ?? 5;
   const progressPct =
@@ -49,11 +54,11 @@ export const OverlayView: React.FC<OverlayViewProps> = ({ state }) => {
         </div>
 
         <div className="-mt-16 md:-mt-24 toon-float">
-          <img
-            src={character.src}
+          <PoseImage
+            character={character}
+            pose="resting"
             alt={character.name}
             className="h-[280px] md:h-[330px] w-auto object-contain drop-shadow-[0_30px_44px_rgba(0,0,0,0.38)]"
-            draggable={false}
           />
         </div>
       </div>
@@ -63,7 +68,7 @@ export const OverlayView: React.FC<OverlayViewProps> = ({ state }) => {
         <p className="text-lg font-extrabold drop-shadow-sm">
           {strictMode
             ? character.strictQuote
-            : event?.visual.promptText || character.breakQuote}
+            : event?.visual.promptText || state.overlay.quote || character.breakQuote}
         </p>
         <p className="mt-1 text-xs text-white/85">
           {event?.visual.subText || '短暂离开屏幕，调整一下呼吸和状态吧'}
@@ -78,8 +83,13 @@ export const OverlayView: React.FC<OverlayViewProps> = ({ state }) => {
           </div>
         )}
 
-        {/* Controls */}
-        <div className="mt-6 flex items-center justify-center gap-3 flex-wrap">
+        {failed && !mirror && <p role="alert">操作失败，请重试</p>}
+        {mirror ? (
+          <div className="mt-6 inline-flex items-center gap-2 rounded-2xl bg-black/25 border border-white/15 px-5 py-2.5 text-xs font-semibold text-white/85">
+            <span>{strictMode ? '严格模式锁定中 · 同步倒计时' : '副屏同步倒计时 · 请在主操作屏操作'}</span>
+          </div>
+        ) : (
+        <fieldset disabled={busy} className="mt-6 flex items-center justify-center gap-3 flex-wrap">
           {strictMode ? (
             <div className="inline-flex items-center gap-2 rounded-2xl bg-black/30 border border-white/20 px-5 py-2.5 text-xs font-semibold text-white/90">
               <Lock className="w-4 h-4 text-amber-200" />
@@ -88,21 +98,23 @@ export const OverlayView: React.FC<OverlayViewProps> = ({ state }) => {
           ) : !isTimed && event ? (
             <>
               <button
-                onClick={() => window.sipApi.checkInEvent(event.id)}
+                onClick={() => act('complete')}
                 className="px-6 py-2.5 rounded-2xl bg-white text-slate-900 hover:scale-[1.02] text-sm font-extrabold flex items-center gap-2 shadow-lg transition"
               >
                 <CheckCircle2 className="w-4 h-4 text-emerald-500" />
                 <span>{event.completion.actionLabel}</span>
               </button>
+              {state.overlay.canSnooze && (
+                <button
+                  onClick={() => act('snooze')}
+                  className="px-5 py-2.5 rounded-2xl bg-white/20 hover:bg-white/30 border border-white/30 text-sm font-bold flex items-center gap-2 transition"
+                >
+                  <Clock className="w-4 h-4" />
+                  <span>推迟 {snoozeMin} 分钟</span>
+                </button>
+              )}
               <button
-                onClick={() => window.sipApi.snoozeOverlay(snoozeMin)}
-                className="px-5 py-2.5 rounded-2xl bg-white/20 hover:bg-white/30 border border-white/30 text-sm font-bold flex items-center gap-2 transition"
-              >
-                <Clock className="w-4 h-4" />
-                <span>推迟 {snoozeMin} 分钟</span>
-              </button>
-              <button
-                onClick={() => window.sipApi.skipTimedEvent(event.id)}
+                onClick={() => act('dismiss')}
                 className="px-5 py-2.5 rounded-2xl bg-black/25 hover:bg-black/35 border border-white/20 text-sm font-bold flex items-center gap-2 transition"
               >
                 <SkipForward className="w-4 h-4" />
@@ -111,15 +123,17 @@ export const OverlayView: React.FC<OverlayViewProps> = ({ state }) => {
             </>
           ) : event ? (
             <>
+              {state.overlay.canSnooze && (
+                <button
+                  onClick={() => act('snooze')}
+                  className="px-5 py-2.5 rounded-2xl bg-white/20 hover:bg-white/30 border border-white/30 text-sm font-bold flex items-center gap-2 transition"
+                >
+                  <Clock className="w-4 h-4" />
+                  <span>推迟 {snoozeMin} 分钟</span>
+                </button>
+              )}
               <button
-                onClick={() => window.sipApi.snoozeOverlay(snoozeMin)}
-                className="px-5 py-2.5 rounded-2xl bg-white/20 hover:bg-white/30 border border-white/30 text-sm font-bold flex items-center gap-2 transition"
-              >
-                <Clock className="w-4 h-4" />
-                <span>推迟 {snoozeMin} 分钟</span>
-              </button>
-              <button
-                onClick={() => window.sipApi.skipTimedEvent(event.id)}
+                onClick={() => act('dismiss')}
                 className="px-5 py-2.5 rounded-2xl bg-black/25 hover:bg-black/35 border border-white/20 text-sm font-bold flex items-center gap-2 transition"
               >
                 <SkipForward className="w-4 h-4" />
@@ -127,7 +141,8 @@ export const OverlayView: React.FC<OverlayViewProps> = ({ state }) => {
               </button>
             </>
           ) : null}
-        </div>
+        </fieldset>
+        )}
       </div>
 
       {strictMode && (

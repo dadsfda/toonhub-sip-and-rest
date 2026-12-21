@@ -2,12 +2,16 @@ import { app } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { CHARACTER_POSES, deriveThemeColors, isBuiltInCharacterId } from '../shared/characters';
 import {
   AppSettings,
   BUILTIN_BREAK_ID,
   BUILTIN_WATER_ID,
   CharacterId,
+  CharacterPose,
+  CustomCharacterMeta,
   DEFAULT_SETTINGS,
+  DEFAULT_WORK_HOURS,
   EventLog,
   ReminderEvent,
   ReminderEventDraft,
@@ -16,6 +20,9 @@ import {
   createBuiltInBreakEvent,
   createBuiltInWaterEvent,
   createDefaultBuiltInEvents,
+  normalizePreviewSeconds,
+  normalizeSnoozeLimit,
+  normalizeWorkHours,
   sanitizeDraft,
 } from '../shared/events';
 
@@ -54,12 +61,13 @@ interface LegacyPersistedDataV1 {
   breakLogs?: LegacyBreakLogV1[];
 }
 
-export interface PersistedDataV2 {
-  schemaVersion: 2;
+export interface PersistedDataV4 {
+  schemaVersion: 4;
   settings: AppSettings;
   events: ReminderEvent[];
   eventLogs: EventLog[];
   triggeredSlots: Record<string, string>;
+  customCharacters: CustomCharacterMeta[];
 }
 
 export function formatDateKey(date: Date = new Date()): string {
@@ -69,26 +77,83 @@ export function formatDateKey(date: Date = new Date()): string {
   return `${y}-${m}-${d}`;
 }
 
+function normalizeSettings(settings: Partial<AppSettings>): AppSettings {
+  const minutes = settings.idleBreakMinutes;
+  const placement =
+    settings.toastPlacement === 'cursor' || settings.toastPlacement === 'display'
+      ? settings.toastPlacement
+      : 'primary';
+  const displayId = settings.toastDisplayId;
+  return {
+    launchAtStartup: settings.launchAtStartup === true,
+    minimizeToTray: settings.minimizeToTray !== false,
+    focusedEventId: typeof settings.focusedEventId === 'string'
+      ? settings.focusedEventId : DEFAULT_SETTINGS.focusedEventId,
+    idleBreakEnabled: settings.idleBreakEnabled === true,
+    idleBreakMinutes: typeof minutes === 'number' && Number.isFinite(minutes)
+      ? Math.max(1, Math.min(60, Math.round(minutes))) : DEFAULT_SETTINGS.idleBreakMinutes,
+    toastPlacement: placement,
+    toastDisplayId: typeof displayId === 'number' && Number.isFinite(displayId) ? displayId : null,
+    overlayScope: settings.overlayScope === 'all' ? 'all' : 'primary',
+    dndSyncEnabled: settings.dndSyncEnabled === true,
+    workHoursEnabled: settings.workHoursEnabled === true,
+    workHours: settings.workHours === undefined
+      ? DEFAULT_WORK_HOURS.map((r) => ({ ...r, weekdays: [...r.weekdays] }))
+      : normalizeWorkHours(settings.workHours),
+  };
+}
+
+function normalizeCustomCharacters(raw: unknown): CustomCharacterMeta[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: CustomCharacterMeta[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    const zhName = typeof item.zhName === 'string' ? item.zhName.trim().slice(0, 16) : '';
+    if (!id || !zhName || seen.has(id) || isBuiltInCharacterId(id) || id === 'auto') continue;
+    if (!/^[a-zA-Z0-9_-]{2,48}$/.test(id)) continue;
+    const rawPoses = isRecord(item.poses) ? item.poses : {};
+    const poses: Partial<Record<CharacterPose, string>> = {};
+    for (const pose of CHARACTER_POSES) {
+      const f = rawPoses[pose];
+      if (typeof f === 'string' && /^[a-zA-Z0-9_.-]+\.(png|webp|jpg|jpeg)$/i.test(f) && !f.includes('..')) {
+        poses[pose] = f;
+      }
+    }
+    if (!poses.idle && Object.keys(poses).length === 0) continue;
+    const colors = deriveThemeColors(typeof item.bg === 'string' ? item.bg : '#6EB5FF');
+    seen.add(id);
+    out.push({
+      id,
+      name: typeof item.name === 'string' && item.name.trim() ? item.name.trim().slice(0, 24) : zhName,
+      zhName,
+      bg: typeof item.bg === 'string' && /^#[0-9a-fA-F]{6}$/.test(item.bg) ? item.bg.toUpperCase() : colors.bg,
+      bgDeep: typeof item.bgDeep === 'string' && /^#[0-9a-fA-F]{6}$/.test(item.bgDeep) ? item.bgDeep.toUpperCase() : colors.bgDeep,
+      panel: typeof item.panel === 'string' && /^#[0-9a-fA-F]{6}$/.test(item.panel) ? item.panel.toUpperCase() : colors.panel,
+      accent: typeof item.accent === 'string' && /^#[0-9a-fA-F]{6}$/.test(item.accent) ? item.accent.toUpperCase() : colors.accent,
+      includeInAuto: item.includeInAuto !== false,
+      poses,
+      createdAt: typeof item.createdAt === 'number' && Number.isFinite(item.createdAt) ? item.createdAt : Date.now(),
+    });
+  }
+  return out;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
 export class LocalStore {
   private filePath: string;
-  private data: PersistedDataV2;
+  private data: PersistedDataV4;
 
   constructor() {
     this.filePath = path.join(app.getPath('userData'), 'sip-and-rest-data.json');
     this.data = this.load();
   }
 
-  private migrateFromV1(raw: string, parsed: LegacyPersistedDataV1): PersistedDataV2 {
-    // Save a one-time backup of the v1 file before migrating
-    try {
-      const backupPath = path.join(app.getPath('userData'), 'sip-and-rest-data.v1.bak.json');
-      if (!fs.existsSync(backupPath)) {
-        fs.writeFileSync(backupPath, raw, 'utf-8');
-      }
-    } catch (err) {
-      console.error('[LocalStore] Failed to write v1 backup:', err);
-    }
-
+  private migrateFromV1(parsed: LegacyPersistedDataV1): PersistedDataV4 {
     const legacySettings = parsed.settings ?? {};
     const now = Date.now();
 
@@ -122,6 +187,8 @@ export class LocalStore {
       style: useOverlay ? 'overlay' : 'toast',
       strictMode: useOverlay && Boolean(legacySettings.strictMode),
       snoozeMinutes: 5,
+      snoozeLimit: null,
+      previewSeconds: 30,
     };
 
     const migratedLogs: EventLog[] = [];
@@ -157,17 +224,19 @@ export class LocalStore {
     migratedLogs.sort((a, b) => a.timestamp - b.timestamp);
 
     const settings: AppSettings = {
+      ...DEFAULT_SETTINGS,
       launchAtStartup: Boolean(legacySettings.launchAtStartup),
       minimizeToTray: legacySettings.minimizeToTray ?? true,
       focusedEventId: BUILTIN_WATER_ID,
     };
 
     return {
-      schemaVersion: 2,
+      schemaVersion: 4,
       settings,
       events: [waterEvent, breakEvent],
       eventLogs: migratedLogs,
       triggeredSlots: {},
+      customCharacters: [],
     };
   }
 
@@ -186,67 +255,182 @@ export class LocalStore {
       .map((ev, idx) => ({ ...ev, order: idx }));
   }
 
-  private load(): PersistedDataV2 {
-    try {
-      if (fs.existsSync(this.filePath)) {
-        const raw = fs.readFileSync(this.filePath, 'utf-8');
-        const parsed = JSON.parse(raw) as Partial<PersistedDataV2> & LegacyPersistedDataV1;
-
-        if (parsed.schemaVersion === 2 && Array.isArray(parsed.events)) {
-          const events = this.ensureBuiltInEvents(parsed.events);
-          const settings: AppSettings = {
-            launchAtStartup: Boolean(parsed.settings?.launchAtStartup ?? DEFAULT_SETTINGS.launchAtStartup),
-            minimizeToTray: parsed.settings?.minimizeToTray ?? DEFAULT_SETTINGS.minimizeToTray,
-            focusedEventId: parsed.settings?.focusedEventId ?? DEFAULT_SETTINGS.focusedEventId,
-          };
-          if (!events.some((e) => e.id === settings.focusedEventId)) {
-            settings.focusedEventId = events[0]?.id ?? BUILTIN_WATER_ID;
-          }
-          return {
-            schemaVersion: 2,
-            settings,
-            events,
-            eventLogs: Array.isArray(parsed.eventLogs) ? parsed.eventLogs : [],
-            triggeredSlots:
-              parsed.triggeredSlots && typeof parsed.triggeredSlots === 'object'
-                ? parsed.triggeredSlots
-                : {},
-          };
-        }
-
-        // Legacy v1 data -> migrate and persist immediately
-        const migrated = this.migrateFromV1(raw, parsed);
-        this.data = migrated;
-        this.save();
-        return migrated;
-      }
-    } catch (err) {
-      console.error('[LocalStore] Failed to load data, falling back to defaults:', err);
+  private readCurrent(parsed: PersistedDataV4): PersistedDataV4 {
+    if (!isRecord(parsed.settings) || !Array.isArray(parsed.events) ||
+        !Array.isArray(parsed.eventLogs) || !isRecord(parsed.triggeredSlots) ||
+        !parsed.eventLogs.every(log => log && typeof log.eventId === 'string' && Number.isFinite(log.timestamp)) ||
+        !Object.values(parsed.triggeredSlots).every(value => typeof value === 'string')) {
+      throw new Error('设置、事件或打卡记录格式错误');
     }
-
-    return {
-      schemaVersion: 2,
-      settings: { ...DEFAULT_SETTINGS },
-      events: createDefaultBuiltInEvents(),
-      eventLogs: [],
-      triggeredSlots: {},
-    };
+    const customCharacters = normalizeCustomCharacters(parsed.customCharacters);
+    const customIds = new Set(customCharacters.map((c) => c.id));
+    const ids = new Set<string>();
+    const events = this.ensureBuiltInEvents(parsed.events.map(ev => {
+      if (!ev || !ev.id || typeof ev.id !== 'string' || ids.has(ev.id) ||
+          typeof ev.name !== 'string' || !ev.visual || !ev.presentation || !ev.completion ||
+          typeof ev.visual.characterId !== 'string' ||
+          !['toast', 'overlay'].includes(ev.presentation.style) ||
+          !Number.isFinite(ev.presentation.snoozeMinutes) || ev.presentation.snoozeMinutes <= 0 ||
+          !['check_in', 'timed'].includes(ev.completion.mode) ||
+          (ev.completion.mode === 'timed' && !(ev.completion.durationMin > 0)) ||
+          !ev.schedule || (ev.schedule.type === 'interval'
+            ? !Number.isFinite(ev.schedule.intervalMin) || ev.schedule.intervalMin <= 0
+            : ev.schedule.type !== 'daily' || !Array.isArray(ev.schedule.times) ||
+              !ev.schedule.times.every(time => typeof time === 'string') || !Array.isArray(ev.schedule.weekdays))) {
+        throw new Error('事件数据损坏或重复');
+      }
+      const charId = ev.visual.characterId;
+      const validChar =
+        charId === 'auto' || isBuiltInCharacterId(charId) || customIds.has(charId);
+      if (!validChar) {
+        const ver = parsed.schemaVersion as number;
+        if (ver === 2 || ver === 3) {
+          throw new Error('事件角色数据损坏');
+        }
+      }
+      ids.add(ev.id);
+      return {
+        ...ev,
+        visual: { ...ev.visual, characterId: validChar ? charId : 'auto' },
+        presentation: {
+          ...ev.presentation,
+          snoozeLimit: normalizeSnoozeLimit(ev.presentation.snoozeLimit),
+          previewSeconds: normalizePreviewSeconds(ev.presentation.previewSeconds),
+        },
+      };
+    }));
+    const settings = normalizeSettings(parsed.settings);
+    if (!events.some(e => e.id === settings.focusedEventId)) settings.focusedEventId = events[0].id;
+    return { ...parsed, schemaVersion: 4, settings, events, customCharacters };
   }
 
-  private save(): void {
+  private load(): PersistedDataV4 {
+    if (!fs.existsSync(this.filePath)) {
+      return {
+        schemaVersion: 4,
+        settings: { ...DEFAULT_SETTINGS, workHours: DEFAULT_WORK_HOURS.map((r) => ({ ...r, weekdays: [...r.weekdays] })) },
+        events: createDefaultBuiltInEvents(),
+        eventLogs: [],
+        triggeredSlots: {},
+        customCharacters: [],
+      };
+    }
+
+    const raw = fs.readFileSync(this.filePath, 'utf-8');
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    if (!isRecord(parsed)) throw new Error('数据文件格式错误');
+    const version = parsed.schemaVersion;
+    let data: PersistedDataV4;
+    if (version === 2 || version === 3 || version === 4) {
+      data = this.readCurrent(parsed as unknown as PersistedDataV4);
+      if (version === 4) return data;
+    } else if ((version === 1 || version === undefined) && !('events' in parsed) &&
+        !('eventLogs' in parsed) && (Array.isArray(parsed.waterLogs) || Array.isArray(parsed.breakLogs)
+          || (isRecord(parsed.settings) && ['waterIntervalMin', 'waterEnabled', 'breakEnabled', 'breakIntervalMin']
+            .some(key => key in (parsed.settings as object))))) {
+      for (const records of [parsed.waterLogs, parsed.breakLogs]) {
+        if (records !== undefined && (!Array.isArray(records) ||
+            !records.every(log => isRecord(log) && Number.isFinite(log.timestamp)))) {
+          throw new Error('旧版打卡数据损坏');
+        }
+      }
+      data = this.migrateFromV1(parsed);
+    } else {
+      throw new Error('无法识别的数据版本，请使用兼容版本打开');
+    }
+
+    // Never replace the user's only copy or silently fall back to an empty profile.
+    const suffix = Date.now() + '-' + crypto.randomUUID();
+    const backup = this.filePath + '.v' + (version ?? 1) + '-' + suffix + '.bak';
+    fs.writeFileSync(backup, raw, { encoding: 'utf8', flag: 'wx' });
+    if (fs.readFileSync(backup, 'utf8') !== raw) throw new Error('原始数据备份校验失败');
+    const temporary = this.filePath + '.' + suffix + '.tmp';
+    const serialized = JSON.stringify(data, null, 2);
+    try {
+      fs.writeFileSync(temporary, serialized, { encoding: 'utf8', flag: 'wx' });
+      const copy = fs.readFileSync(temporary, 'utf8');
+      if (copy !== serialized) throw new Error('新版本数据校验失败');
+      this.readCurrent(JSON.parse(copy));
+      fs.renameSync(temporary, this.filePath);
+    } finally {
+      if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
+    }
+    return data;
+  }
+
+  private save(): boolean {
     try {
       const dir = path.dirname(this.filePath);
       if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true });
       }
       fs.writeFileSync(this.filePath, JSON.stringify(this.data, null, 2), 'utf-8');
+      return true;
     } catch (err) {
       console.error('[LocalStore] Failed to save data:', err);
+      return false;
     }
   }
 
-  getData(): PersistedDataV2 {
+  getData(): PersistedDataV4 {
     return this.data;
+  }
+
+  getCustomCharacters(): CustomCharacterMeta[] {
+    return this.data.customCharacters;
+  }
+
+  getCustomCharacterById(id: string): CustomCharacterMeta | undefined {
+    return this.data.customCharacters.find((c) => c.id === id);
+  }
+
+  getEventsReferencingCharacter(characterId: string): { id: string; name: string }[] {
+    return this.data.events
+      .filter((e) => e.visual.characterId === characterId)
+      .map((e) => ({ id: e.id, name: e.name }));
+  }
+
+  addCustomCharacter(meta: CustomCharacterMeta): CustomCharacterMeta {
+    this.data.customCharacters.push(meta);
+    this.save();
+    return meta;
+  }
+
+  updateCustomCharacter(
+    id: string,
+    patch: Partial<Pick<CustomCharacterMeta, 'name' | 'zhName' | 'bg' | 'bgDeep' | 'panel' | 'accent' | 'includeInAuto' | 'poses'>>
+  ): CustomCharacterMeta | undefined {
+    const idx = this.data.customCharacters.findIndex((c) => c.id === id);
+    if (idx === -1) return undefined;
+    const prev = this.data.customCharacters[idx];
+    const updated: CustomCharacterMeta = {
+      ...prev,
+      ...patch,
+      poses: patch.poses ? { ...prev.poses, ...patch.poses } : prev.poses,
+    };
+    this.data.customCharacters[idx] = updated;
+    this.save();
+    return updated;
+  }
+
+  deleteCustomCharacter(id: string, fallbackToAuto = true): { removed: boolean; referencedEvents: { id: string; name: string }[] } {
+    const referenced = this.getEventsReferencingCharacter(id);
+    const exists = this.data.customCharacters.some((c) => c.id === id);
+    if (!exists) return { removed: false, referencedEvents: referenced };
+    if (referenced.length > 0 && !fallbackToAuto) {
+      return { removed: false, referencedEvents: referenced };
+    }
+    this.data.customCharacters = this.data.customCharacters.filter((c) => c.id !== id);
+    if (referenced.length > 0 && fallbackToAuto) {
+      const now = Date.now();
+      this.data.events = this.data.events.map((ev) =>
+        ev.visual.characterId === id
+          ? { ...ev, visual: { ...ev.visual, characterId: 'auto' }, updatedAt: now }
+          : ev
+      );
+    }
+    this.save();
+    return { removed: true, referencedEvents: referenced };
   }
 
   getSettings(): AppSettings {
@@ -254,7 +438,7 @@ export class LocalStore {
   }
 
   updateSettings(partial: Partial<AppSettings>): AppSettings {
-    this.data.settings = { ...this.data.settings, ...partial };
+    this.data.settings = normalizeSettings({ ...this.data.settings, ...partial });
     this.save();
     return this.data.settings;
   }
@@ -293,7 +477,7 @@ export class LocalStore {
       pinned: patch.pinned ?? prev.pinned,
       schedule: patch.schedule ?? prev.schedule,
       completion: patch.completion ?? prev.completion,
-      presentation: patch.presentation ?? prev.presentation,
+      presentation: { ...prev.presentation, ...patch.presentation },
       visual: patch.visual ?? prev.visual,
     };
     const clean = sanitizeDraft(mergedDraft);
@@ -377,7 +561,10 @@ export class LocalStore {
       durationSec: ev.completion.mode === 'timed' ? durationSec : undefined,
     };
     this.data.eventLogs.push(log);
-    this.save();
+    if (!this.save()) {
+      this.data.eventLogs.pop();
+      return undefined;
+    }
     return log;
   }
 

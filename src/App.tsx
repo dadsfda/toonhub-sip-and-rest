@@ -12,8 +12,16 @@ import { OverlayView } from './components/OverlayView';
 
 const INITIAL_STATE: RuntimeState = {
   paused: false,
+  userPaused: false,
+  pauseUntil: null,
+  pauseLabel: '',
+  dndActive: false,
+  outsideWorkHours: false,
+  nextWorkStartAt: null,
   eventRuntime: {},
   activeToast: null,
+  preview: null,
+  feedback: null,
   pendingToastCount: 0,
   overlay: {
     active: false,
@@ -31,6 +39,8 @@ const INITIAL_STATE: RuntimeState = {
   settings: DEFAULT_SETTINGS,
   events: createDefaultBuiltInEvents(),
   eventLogs: [],
+  customCharacters: [],
+  displays: [],
 };
 
 type TabId = 'home' | 'events' | 'dashboard' | 'settings';
@@ -66,6 +76,10 @@ export const App: React.FC = () => {
 
   if (route === 'overlay') {
     return <OverlayView state={state} />;
+  }
+
+  if (route === 'overlay-mirror') {
+    return <OverlayView state={state} mirror />;
   }
 
   const hero = resolveActiveHero(state, nowMs);

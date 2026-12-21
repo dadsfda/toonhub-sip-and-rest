@@ -17,6 +17,7 @@ import {
   getTodayCompletedCount,
 } from '../utils/stats';
 import { EventIcon } from './EventIcon';
+import { PoseImage } from './PoseImage';
 
 interface HeroHomeProps {
   state: RuntimeState;
@@ -123,6 +124,16 @@ export const HeroHome: React.FC<HeroHomeProps> = ({ state, hero, onOpenEvents })
           <span className="rounded-full bg-white/20 px-3 py-1 text-xs font-semibold backdrop-blur-md truncate">
             {hero.statusLabel}
           </span>
+          {hero.urgentEvent && hero.urgentEvent.id !== focusedEvent?.id && (
+            <button
+              type="button"
+              onClick={() => selectFocused(hero.urgentEvent!.id)}
+              className="app-no-drag shrink-0 rounded-full bg-amber-300/90 text-slate-950 px-3 py-1 text-xs font-extrabold shadow-sm animate-pulse hover:scale-[1.03] transition"
+              title="点击切换到即将到点的事件"
+            >
+              即将到点 · {hero.urgentEvent.name}
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
@@ -136,14 +147,15 @@ export const HeroHome: React.FC<HeroHomeProps> = ({ state, hero, onOpenEvents })
           )}
 
           <button
-            onClick={() => window.sipApi.togglePause()}
+            disabled={state.paused && !state.userPaused}
+            onClick={() => window.sipApi.togglePause(!state.userPaused)}
             className="app-no-drag flex items-center gap-1.5 rounded-full bg-black/20 hover:bg-black/30 px-3 py-1 text-xs font-semibold backdrop-blur-md border border-white/20 transition"
-            title={state.paused ? '恢复全部提醒' : '暂停全部提醒'}
+            title={state.userPaused ? '立即恢复' : state.pauseLabel || '暂停全部提醒'}
           >
             {state.paused ? (
               <>
                 <Play className="w-3.5 h-3.5 text-emerald-200" />
-                <span>已暂停</span>
+                <span>{state.pauseLabel}</span>
               </>
             ) : (
               <>
@@ -172,7 +184,7 @@ export const HeroHome: React.FC<HeroHomeProps> = ({ state, hero, onOpenEvents })
           >
             <div className="mb-1 opacity-0 px-4 py-2 text-xs">placeholder</div>
             <img
-              src={getCharacterById(exitingCharId).src}
+              src={getCharacterById(exitingCharId, state.customCharacters).src}
               alt="exiting"
               className="h-[285px] md:h-[315px] w-auto object-contain drop-shadow-[0_26px_38px_rgba(0,0,0,0.28)]"
               draggable={false}
@@ -194,11 +206,11 @@ export const HeroHome: React.FC<HeroHomeProps> = ({ state, hero, onOpenEvents })
             className={hasSwitched ? 'toon-enter-from-right' : ''}
           >
             <div key={popKey} className={hero.isCelebrating ? 'toon-celebrate' : 'toon-float'}>
-              <img
-                src={hero.character.src}
+              <PoseImage
+                character={hero.character}
+                pose={hero.pose}
                 alt={hero.character.name}
                 className="h-[285px] md:h-[315px] w-auto object-contain drop-shadow-[0_26px_38px_rgba(0,0,0,0.32)]"
-                draggable={false}
               />
             </div>
           </div>
@@ -237,13 +249,16 @@ export const HeroHome: React.FC<HeroHomeProps> = ({ state, hero, onOpenEvents })
             const goal = ev.completion.dailyGoal;
             const pct = goal > 0 ? Math.min(100, Math.round((todayCnt / goal) * 100)) : 0;
             const isFocused = focusedEvent?.id === ev.id;
+            const isUrgent = hero.urgentEventIds.includes(ev.id);
 
             return (
               <div
                 key={ev.id}
                 onClick={() => selectFocused(ev.id)}
                 className={`app-no-drag shrink-0 w-[268px] rounded-2xl backdrop-blur-md p-3.5 cursor-pointer transition flex flex-col justify-between border ${
-                  isFocused
+                  isUrgent
+                    ? 'bg-black/30 border-amber-300 ring-2 ring-amber-300/60 shadow-[0_0_24px_rgba(252,211,77,0.35)]'
+                    : isFocused
                     ? 'bg-black/30 border-white/75 shadow-[0_10px_28px_rgba(0,0,0,0.2)]'
                     : 'bg-black/20 border-white/20 hover:bg-black/25 hover:border-white/40'
                 }`}
@@ -253,6 +268,11 @@ export const HeroHome: React.FC<HeroHomeProps> = ({ state, hero, onOpenEvents })
                     <EventIcon icon={ev.visual.icon} className="w-3.5 h-3.5 shrink-0" />
                     <span className="truncate">{ev.name}</span>
                     {ev.pinned && <Pin className="w-3 h-3 text-amber-200 shrink-0" />}
+                    {isUrgent && (
+                      <span className="rounded-md bg-amber-300 text-slate-950 px-1.5 py-0.5 text-[10px] font-extrabold shrink-0 animate-pulse">
+                        即将到点
+                      </span>
+                    )}
                   </div>
 
                   <span className="text-[11px] font-bold text-white/85 shrink-0">
@@ -268,7 +288,9 @@ export const HeroHome: React.FC<HeroHomeProps> = ({ state, hero, onOpenEvents })
                       {formatCountdown(rt?.remainingSec)}
                     </div>
                     <div className="mt-1 text-[10px] text-white/75">
-                      {rt?.nextTimeLabel
+                      {rt?.idle ? '离席中，返回后重新计时'
+                        : rt?.workPaused ? '非工作时段，已冻结'
+                        : rt?.nextTimeLabel
                         ? `${ev.schedule.type === 'daily' ? '下次' : ''} ${rt.nextTimeLabel}`
                         : ev.schedule.type === 'interval'
                         ? `每 ${ev.schedule.intervalMin} 分钟`

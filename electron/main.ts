@@ -1,3 +1,17 @@
+import { BreakIdle, PauseChoice, PauseState, resolveNextWorkStart, tomorrowMorning } from './activity';
+import { DndWatcher } from './dnd';
+import { pickLine } from './lines';
+import type {
+  CharacterPose,
+  CustomCharacterImportInput,
+  CustomCharacterMeta,
+  CustomCharacterUpdateInput,
+  DisplayInfo,
+  Feedback,
+  Preview,
+  ReminderAction,
+  ReminderRound,
+} from '../shared/types';
 import {
   app,
   BrowserWindow,
@@ -8,13 +22,16 @@ import {
   MenuItemConstructorOptions,
   nativeImage,
   Notification,
+  powerMonitor,
+  protocol,
   screen,
   Tray,
 } from 'electron';
 import { autoUpdater } from 'electron-updater';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { CHARACTERS } from '../shared/characters';
+import { CHARACTER_POSES, CHARACTERS, deriveThemeColors } from '../shared/characters';
 import {
   AppSettings,
   BUILTIN_BREAK_ID,
@@ -31,9 +48,20 @@ import {
 import {
   ALL_WEEKDAYS,
   computeNextDailyOccurrence,
+  isWithinWorkHours,
   normalizeHHMM,
+  resolveEventCharacter,
 } from '../shared/events';
 import { formatDateKey, LocalStore } from './store';
+
+if (protocol?.registerSchemesAsPrivileged) {
+  protocol.registerSchemesAsPrivileged([
+    {
+      scheme: 'sip-asset',
+      privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: false },
+    },
+  ]);
+}
 
 const DEV_SERVER_URL = 'http://localhost:5178';
 const isDev = process.env.VITE_DEV_SERVER === '1';
@@ -43,23 +71,44 @@ let store: LocalStore;
 let mainWindow: BrowserWindow | null = null;
 let toastWindow: BrowserWindow | null = null;
 let overlayWindow: BrowserWindow | null = null;
+const overlayWindows = new Map<number, BrowserWindow>();
+const overlayReadyIds = new Set<number>();
+let primaryOverlayDisplayId: number | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
+let lastOutsideWorkHours = false;
 
-let paused = false;
+const pause = new PauseState();
+const idle = new BreakIdle();
+const dndWatcher = new DndWatcher((active) => {
+  if (pause.dnd === active) return;
+  pause.dnd = active;
+  syncPause();
+  if (!pause.paused && !overlayState.active) checkDue(new Date(), false);
+});
+const snoozes = new Map<string, number>();
 const intervalRemainingMap = new Map<string, number>();
 const snoozedUntilMap = new Map<string, number>();
+type QueuedToast = Omit<ToastPayload, 'displayId'>;
 let activeToast: ToastPayload | null = null;
-const pendingToastQueue: ToastPayload[] = [];
+const pendingToastQueue: QueuedToast[] = [];
 let celebrateUntil = 0;
 let celebrateEventId: string | null = null;
 let lastRolledCharId: CharacterId | null = null;
 
+function getAutoCharacterPool(): CharacterId[] {
+  const customIds = store
+    ? store.getCustomCharacters().filter((c) => c.includeInAuto).map((c) => c.id)
+    : [];
+  return [...CHARACTERS.map((c) => c.id), ...customIds];
+}
+
 function pickRandomCharacterId(): CharacterId {
-  const pool = CHARACTERS.filter((c) => c.id !== lastRolledCharId);
-  const chosen = pool[Math.floor(Math.random() * pool.length)] ?? CHARACTERS[0];
-  lastRolledCharId = chosen.id;
-  return chosen.id;
+  const all = getAutoCharacterPool();
+  const pool = all.length > 1 ? all.filter((id) => id !== lastRolledCharId) : all;
+  const chosen = pool[Math.floor(Math.random() * pool.length)] ?? CHARACTERS[0].id;
+  lastRolledCharId = chosen;
+  return chosen;
 }
 
 let updateState: UpdateState = {
@@ -94,7 +143,223 @@ function createTrayIcon(): Electron.NativeImage {
   return nativeImage.createFromDataURL(TRAY_ICON_PNG_DATA_URL);
 }
 
+const FEEDBACK_MS = 700;
+let sequence = 0;
+let preview: Preview | null = null;
+let feedback: Feedback | null = null;
+let celebration: RuntimeState['celebration'];
+
+const rounds = new Map<string, ReminderRound>();
+// Suppression lasts until resolution, even if the toast window becomes free again.
+const warned = new Set<string>();
+const postponed = new Set<string>();
+
+function getPreviewSeconds(ev: ReminderEvent): number {
+  return ev.presentation.previewSeconds ?? 30;
+}
+
+function isOutsideWorkHours(now: Date = new Date()): boolean {
+  const settings = store.getSettings();
+  if (!settings.workHoursEnabled) return false;
+  return !isWithinWorkHours(now, settings.workHours);
+}
+
+function listDisplays(): DisplayInfo[] {
+  const primaryId = screen.getPrimaryDisplay().id;
+  return screen.getAllDisplays().map((d, idx) => {
+    const isPrimary = d.id === primaryId;
+    const { width, height } = d.bounds ?? d.workArea;
+    const scale = d.scaleFactor ?? 1;
+    return {
+      id: d.id,
+      isPrimary,
+      width,
+      height,
+      scaleFactor: scale,
+      label: `${isPrimary ? '主屏' : `副屏 ${idx + 1}`}（${width}×${height}${scale !== 1 ? ` · ${Math.round(scale * 100)}%` : ''}）`,
+    };
+  });
+}
+
+function promptFor(ev: ReminderEvent, id: CharacterId): string {
+  if (ev.id === BUILTIN_WATER_ID) return pickLine(id, 'water');
+  if (ev.id === BUILTIN_BREAK_ID) return pickLine(id, 'rest');
+  return '';
+}
+
+function getRound(ev: ReminderEvent): ReminderRound {
+  const existing = rounds.get(ev.id);
+  if (existing) return existing;
+  const characterId = ev.visual.characterId === 'auto' ? pickRandomCharacterId() : ev.visual.characterId;
+  const round = {
+    roundId: ++sequence,
+    eventId: ev.id,
+    characterId,
+    quote: promptFor(ev, characterId),
+  };
+  rounds.set(ev.id, round);
+  return round;
+}
+
+function cancelPreview(id: string, allowRepeat = false): void {
+  if (allowRepeat) warned.delete(id);
+  if (preview?.eventId !== id) return;
+  preview = null;
+  toastWindow?.hide();
+}
+
+function forgetRound(id: string): void {
+  cancelPreview(id);
+  rounds.delete(id);
+  warned.delete(id);
+  postponed.delete(id);
+  snoozes.delete(id);
+  if (feedback?.eventId === id) {
+    feedback = null;
+    toastWindow?.hide();
+  }
+}
+
+function setUserPause(choice: PauseChoice): void {
+  const settings = store.getSettings();
+  const now = new Date();
+  if (choice === 'next-work') {
+    const nextStart = resolveNextWorkStart(now, settings.workHoursEnabled, settings.workHours);
+    pause.set('next-work', nextStart?.getTime());
+  } else {
+    pause.set(choice);
+  }
+  syncPause();
+  if (!pause.paused && !overlayState.active) checkDue(new Date(), false);
+}
+
+function syncPause(): void {
+  if (!pause.system && overlayWaiting && (!pause.userPaused || overlayManual)) revealOverlay();
+  if (pause.paused) {
+    if (pause.system && feedback) {
+      feedback = null;
+      toastWindow?.hide();
+    }
+    if (preview) cancelPreview(preview.eventId, true);
+    if (activeToast && (pause.system || !activeToast.shown)) {
+      pendingToastQueue.unshift(activeToast);
+      activeToast = null;
+      toastWindow?.hide();
+    }
+    broadcastState();
+    return;
+  }
+  updateIdle(Date.now(), true);
+  flushToastQueue();
+}
+
+function onPower(key: 'locked' | 'suspended', value: boolean): void {
+  if (pause[key] === value) return;
+  pause[key] = value;
+  if (!pause.system) {
+    idle.afterWake(Date.now());
+    if (store.getSettings().dndSyncEnabled) dndWatcher.pollNow();
+  }
+  pause.expire(Date.now());
+  syncPause();
+  // Resume is not a timer tick. Only wall-clock deadlines are eligible.
+  if (!pause.paused && !overlayState.active) checkDue(new Date(), false);
+}
+
+const onLock = () => onPower('locked', true);
+const onUnlock = () => onPower('locked', false);
+const onSuspend = () => onPower('suspended', true);
+const onResume = () => onPower('suspended', false);
+
+function updateIdle(now: number, force = false): boolean {
+  const settings = store.getSettings();
+  if (!settings.idleBreakEnabled && !idle.frozen) return false;
+  const ev = store.getEventById(BUILTIN_BREAK_ID);
+  if (!settings.idleBreakEnabled || !ev?.enabled || ev.schedule.type !== 'interval' ||
+      overlayState.eventId === ev.id || activeToast?.eventId === ev.id ||
+      pendingToastQueue.some(item => item.eventId === ev.id && item.shown) ||
+      snoozes.has(ev.id)) {
+    idle.clear();
+    return false;
+  }
+  if (pause.system || isOutsideWorkHours(new Date(now))) return false;
+  const remaining = intervalRemainingMap.get(ev.id);
+  const preSec = getPreviewSeconds(ev);
+  idle.sample(settings, now, () => powerMonitor.getSystemIdleTime(),
+    force || remaining === 1 || (preSec > 0 && remaining === preSec + 1));
+  if (!pause.paused && idle.takeReturn()) {
+    initEventTimer(ev);
+    return true;
+  }
+  if (idle.frozen) {
+    cancelPreview(ev.id, true);
+    if (pendingToastQueue.some(item => item.eventId === ev.id)) removeEventFromQueue(ev.id);
+    if (rounds.has(ev.id)) forgetRound(ev.id);
+  }
+  return false;
+}
+
+function canSnooze(id: string, preAlert = false): boolean {
+  const limit = store.getEventById(id)?.presentation.snoozeLimit;
+  return limit == null ? !preAlert || !postponed.has(id) : (snoozes.get(id) ?? 0) < limit;
+}
+
+function updatePreview(ev: ReminderEvent, seconds: number): void {
+  if (ev.presentation.style !== 'overlay' || ev.completion.mode !== 'timed') return;
+  if (getPreviewSeconds(ev) <= 0) return;
+  if (preview?.eventId === ev.id) {
+    preview.seconds = seconds;
+    return;
+  }
+  if (warned.has(ev.id)) return;
+  // A pre-alert never occupies the FIFO or stops the interval clock.
+  warned.add(ev.id);
+  if (activeToast || pendingToastQueue.length || preview || overlayState.active) return;
+  feedback = null;
+  preview = { ...getRound(ev), displayId: ++sequence, seconds, canSnooze: canSnooze(ev.id, true) };
+  presentToastWindow();
+}
+
+function recordCompletion(ev: ReminderEvent, duration?: number) {
+  const log = store.addEventLog(ev.id, 'completed', duration);
+  if (!log) return undefined;
+  const goal = ev.completion.dailyGoal;
+  const reached = goal > 0 && store.getTodayEventCount(ev.id) === goal;
+  const characterId = rounds.get(ev.id)?.characterId ?? resolveEventCharacter(ev, undefined, store.getCustomCharacters()).id;
+  celebration = {
+    characterId,
+    kind: reached ? 'goal' : 'completed',
+    quote: reached ? '今日目标达成，给你撒花！' : pickLine(characterId, 'completed'),
+  };
+  celebrateUntil = Date.now() + 4500;
+  celebrateEventId = ev.id;
+  return celebration;
+}
+
+function showFeedback(payload: ReminderRound, kind: Feedback['kind'], quote: string): void {
+  activeToast = null;
+  if (pendingToastQueue.length || pause.paused) {
+    closeToastWindow();
+    return;
+  }
+  const displayId = ++sequence;
+  const { roundId, eventId, characterId } = payload;
+  feedback = { roundId, eventId, characterId, displayId, kind, quote };
+  broadcastState();
+  setTimeout(() => {
+    if (feedback?.displayId === displayId) closeToastWindow();
+  }, FEEDBACK_MS);
+}
+
+function triggerToast(eventId: string, slotKey?: string, scheduledAt?: number, manual = false): void {
+  const ev = store.getEventById(eventId);
+  if (!ev || isEventQueuedOrActive(eventId) || pause.system || ((pause.userPaused || pause.dnd) && !manual)) return;
+  enqueueOrShowToast({ ...getRound(ev), triggeredAt: Date.now(), slotKey, scheduledAt, manual });
+}
+
 function initEventTimer(ev: ReminderEvent): void {
+  if (ev.id === BUILTIN_BREAK_ID) idle.clear();
+  if (!isEventQueuedOrActive(ev.id)) forgetRound(ev.id);
   if (ev.schedule.type === 'interval') {
     intervalRemainingMap.set(ev.id, ev.schedule.intervalMin * 60);
   } else {
@@ -173,10 +438,13 @@ function buildEventRuntimeMap(): Record<string, EventRuntimeStatus> {
 
     if (ev.schedule.type === 'interval') {
       const rem = intervalRemainingMap.get(ev.id) ?? ev.schedule.intervalMin * 60;
+      const workPaused = isOutsideWorkHours(now);
       result[ev.id] = {
         eventId: ev.id,
         remainingSec: rem,
-        nextTriggerAt: nowMs + rem * 1000,
+        idle: ev.id === BUILTIN_BREAK_ID && idle.frozen,
+        workPaused,
+        nextTriggerAt: pause.paused || workPaused || (ev.id === BUILTIN_BREAK_ID && idle.frozen) ? null : nowMs + rem * 1000,
         nextTimeLabel: undefined,
         snoozedUntil: null,
         pending,
@@ -217,33 +485,60 @@ function buildEventRuntimeMap(): Record<string, EventRuntimeStatus> {
 
 function getRuntimeState(): RuntimeState {
   const data = store.getData();
+  const now = new Date();
+  const outside = isOutsideWorkHours(now);
+  const nextWork = outside
+    ? resolveNextWorkStart(now, data.settings.workHoursEnabled, data.settings.workHours)?.getTime() ?? null
+    : null;
   return {
-    paused,
+    paused: pause.paused,
+    pauseLabel: pause.label(),
+    userPaused: pause.userPaused,
+    pauseUntil: pause.until,
+    dndActive: pause.dnd,
+    outsideWorkHours: outside,
+    nextWorkStartAt: nextWork,
     eventRuntime: buildEventRuntimeMap(),
-    activeToast,
+    activeToast: activeToast && { ...activeToast, canSnooze: canSnooze(activeToast.eventId) },
+    preview: preview && { ...preview, canSnooze: canSnooze(preview.eventId, true) },
+    feedback,
+    celebration,
     pendingToastCount: pendingToastQueue.length,
-    overlay: { ...overlayState },
+    overlay: { ...overlayState, canSnooze: !!overlayState.eventId && !overlayState.strictMode && canSnooze(overlayState.eventId) },
     celebrateUntil,
     celebrateEventId,
     update: { ...updateState },
     settings: data.settings,
     events: data.events,
     eventLogs: data.eventLogs,
+    customCharacters: data.customCharacters,
+    displays: listDisplays(),
   };
 }
 
-function broadcastState(): void {
-  const state = getRuntimeState();
-  for (const win of [mainWindow, toastWindow, overlayWindow]) {
-    if (win && !win.isDestroyed()) {
+// Countdown ticks need neither hidden-window IPC nor a rebuilt native menu.
+let trayDay = '';
+function broadcastState(countdownOnly = false): void {
+  let state: RuntimeState | undefined;
+  const targets = new Set<BrowserWindow>();
+  if (mainWindow && !mainWindow.isDestroyed()) targets.add(mainWindow);
+  if (toastWindow && !toastWindow.isDestroyed()) targets.add(toastWindow);
+  if (overlayWindow && !overlayWindow.isDestroyed()) targets.add(overlayWindow);
+  for (const w of overlayWindows.values()) {
+    if (!w.isDestroyed()) targets.add(w);
+  }
+  for (const win of targets) {
+    if (!countdownOnly || win.isVisible()) {
+      state ??= getRuntimeState();
       win.webContents.send('state:update', state);
     }
   }
-  updateTrayMenu();
+  if (!countdownOnly) updateTrayMenu();
 }
 
 function updateTrayMenu(): void {
   if (!tray) return;
+  trayDay = formatDateKey();
   const events = store.getEvents();
   const enabledEvents = events
     .filter((e) => e.enabled)
@@ -260,7 +555,7 @@ function updateTrayMenu(): void {
       tooltipSummary = `${focused.name} 今日 ${todayCnt} ${focused.completion.unit}`;
     }
   }
-  tray.setToolTip(`TOONHUB Sip & Rest | ${tooltipSummary}${paused ? ' (已暂停)' : ''}`);
+  tray.setToolTip(`TOONHUB Sip & Rest | ${tooltipSummary}${pause.paused ? ' (' + pause.label() + ')' : ''}`);
 
   const eventItems: MenuItemConstructorOptions[] = enabledEvents.slice(0, 5).map((ev) => {
     const todayCnt = store.getTodayEventCount(ev.id);
@@ -283,9 +578,16 @@ function updateTrayMenu(): void {
     };
   });
 
+  const settings = store.getSettings();
+  const nextWork = resolveNextWorkStart(new Date(), settings.workHoursEnabled, settings.workHours);
+  const tomorrow = tomorrowMorning();
+  const nextWorkDiffers = nextWork && nextWork.getTime() !== tomorrow.getTime();
+  const formatDateTime = (d: Date) =>
+    `${d.toLocaleDateString('zh-CN')} ${d.toTimeString().slice(0, 5)}`;
+
   const template: MenuItemConstructorOptions[] = [
     {
-      label: `TOONHUB · ${paused ? '提醒已暂停' : `运行中 (${enabledEvents.length} 项)`}`,
+      label: `TOONHUB · ${pause.paused ? pause.label() : isOutsideWorkHours() ? '非工作时段（间隔已冻结）' : `运行中 (${enabledEvents.length} 项)`}`,
       enabled: false,
     },
     { type: 'separator' },
@@ -295,12 +597,21 @@ function updateTrayMenu(): void {
     },
     ...(eventItems.length > 0 ? [{ type: 'separator' as const }, ...eventItems] : []),
     { type: 'separator' },
+    ...(pause.userPaused ? [{ label: '立即恢复', click: () => setUserPause(null) }] : []),
     {
-      label: paused ? '恢复全部提醒' : '暂停全部提醒',
-      click: () => {
-        paused = !paused;
-        broadcastState();
-      },
+      label: pause.userPaused ? '更改暂停时长' : '暂停提醒',
+      submenu: [
+        ...([15, 30, 60, 120] as const).map(minutes => ({
+          label: minutes < 60 ? minutes + ' 分钟' : minutes / 60 + ' 小时',
+          click: () => setUserPause(minutes),
+        })),
+        { label: '暂停至明天 ' + formatDateTime(tomorrow),
+          click: () => setUserPause('tomorrow') },
+        ...(nextWorkDiffers && nextWork
+          ? [{ label: '暂停至下个工作时段 ' + formatDateTime(nextWork), click: () => setUserPause('next-work' as PauseChoice) }]
+          : []),
+        { label: '一直暂停（本次运行）', click: () => setUserPause('indefinite') },
+      ],
     },
     { type: 'separator' },
     {
@@ -349,6 +660,7 @@ function createMainWindow(): void {
     },
   });
 
+  mainWindow.on('show', () => broadcastState(true));
   mainWindow.loadURL(getRendererUrl('main'));
 
   mainWindow.once('ready-to-show', () => {
@@ -368,24 +680,77 @@ function createMainWindow(): void {
   });
 }
 
-function showToastWindow(payload: ToastPayload): void {
+function showToastWindow(payload: QueuedToast): void {
   const ev = store.getEventById(payload.eventId);
   if (!ev) return;
 
-  activeToast = payload;
-  const display = screen.getPrimaryDisplay();
-  const { width: workWidth, height: workHeight, x: workX, y: workY } = display.workArea;
-  const toastW = 430;
-  const toastH = 264;
-  const posX = workX + workWidth - toastW - 18;
-  const posY = workY + workHeight - toastH - 16;
+  preview = null;
+  feedback = null;
+  activeToast = { ...payload, displayId: ++sequence };
+  presentToastWindow();
+}
 
+const toastW = 430;
+const toastH = 264;
+let toastReady = false;
+let toastScreen: number | undefined;
+
+function toastPosition(display: Electron.Display) {
+  const { width, height, x, y } = display.workArea;
+  return { x: x + Math.max(0, width - toastW - 18), y: y + Math.max(0, height - toastH - 16) };
+}
+
+function targetDisplay() {
+  const settings = store.getSettings();
+  if (settings.toastPlacement === 'cursor') {
+    try {
+      return screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+    } catch {
+      // The cursor's display may have been unplugged during the query.
+    }
+  } else if (settings.toastPlacement === 'display' && settings.toastDisplayId !== null) {
+    const matched = screen.getAllDisplays().find((d) => d.id === settings.toastDisplayId);
+    if (matched) return matched;
+  }
+  return screen.getPrimaryDisplay();
+}
+
+function keepToastOnScreen(): void {
+  if (!toastWindow?.isVisible()) return;
+  const display = screen.getAllDisplays().find(d => d.id === toastScreen) ?? screen.getPrimaryDisplay();
+  const area = display.workArea;
+  const bounds = toastWindow.getBounds();
+  if (display.id === toastScreen && bounds.x >= area.x && bounds.y >= area.y &&
+      bounds.x + bounds.width <= area.x + area.width && bounds.y + bounds.height <= area.y + area.height) return;
+  const { x, y } = toastPosition(display);
+  toastScreen = display.id;
+  toastWindow.setPosition(x, y);
+}
+
+function revealToast(): void {
+  if (!toastReady || !toastWindow || (!activeToast && !preview) || overlayState.active || pause.system) return;
+  if ((pause.userPaused || pause.dnd) && !activeToast?.manual) return;
+  if (activeToast?.slotKey && !validQueuedToast(activeToast, Date.now())) {
+    forgetRound(activeToast.eventId);
+    closeToastWindow();
+    return;
+  }
+  const display = targetDisplay();
+  const { x, y } = toastPosition(display);
+  toastScreen = display.id;
+  toastWindow.setPosition(x, y);
+  toastWindow.setAlwaysOnTop(true, 'floating');
+  if (activeToast) activeToast.shown = true;
+  toastWindow.showInactive();
+  broadcastState();
+}
+
+function presentToastWindow(): void {
   if (!toastWindow || toastWindow.isDestroyed()) {
+    toastReady = false;
     toastWindow = new BrowserWindow({
       width: toastW,
       height: toastH,
-      x: posX,
-      y: posY,
       frame: false,
       transparent: true,
       resizable: false,
@@ -404,34 +769,47 @@ function showToastWindow(payload: ToastPayload): void {
       },
     });
 
-    toastWindow.loadURL(getRendererUrl('toast'));
-    toastWindow.once('ready-to-show', () => {
-      toastWindow?.setAlwaysOnTop(true, 'floating');
-      toastWindow?.showInactive();
-      broadcastState();
+    const win = toastWindow;
+    win.once('ready-to-show', () => {
+      if (toastWindow !== win) return;
+      toastReady = true;
+      revealToast();
     });
-    toastWindow.on('closed', () => {
-      toastWindow = null;
+    win.on('closed', () => {
+      if (toastWindow === win) {
+        toastWindow = null;
+        toastReady = false;
+      }
     });
+    win.loadURL(getRendererUrl('toast'));
   } else {
-    toastWindow.setPosition(posX, posY);
-    toastWindow.setAlwaysOnTop(true, 'floating');
-    toastWindow.showInactive();
-    broadcastState();
+    revealToast();
   }
 }
 
+function validQueuedToast(item: QueuedToast, now: number): boolean {
+  const ev = store.getEventById(item.eventId);
+  if (!ev?.enabled || rounds.get(item.eventId)?.roundId !== item.roundId) return false;
+  if (!item.slotKey || item.shown) return true;
+  if (ev.schedule.type !== 'daily' || item.scheduledAt === undefined) return false;
+  const time = item.slotKey.split('@')[1];
+  const age = now - item.scheduledAt;
+  const { times, weekdays } = ev.schedule;
+  return age >= 0 && age <= DAILY_GRACE_WINDOW_MS &&
+    times.some(value => normalizeHHMM(value) === time) &&
+    (!weekdays.length || weekdays.includes(new Date(item.scheduledAt).getDay()));
+}
+
 function flushToastQueue(): void {
-  if (overlayState.active || activeToast) {
-    broadcastState();
-    return;
-  }
-  while (pendingToastQueue.length > 0) {
-    const next = pendingToastQueue.shift()!;
-    const ev = store.getEventById(next.eventId);
-    if (ev && ev.enabled) {
-      showToastWindow(next);
-      return;
+  if (!pause.paused && !overlayState.active && !activeToast) {
+    const now = Date.now();
+    while (pendingToastQueue.length) {
+      const next = pendingToastQueue.shift()!;
+      if (validQueuedToast(next, now)) {
+        showToastWindow(next);
+        return;
+      }
+      forgetRound(next.eventId);
     }
   }
   broadcastState();
@@ -439,6 +817,8 @@ function flushToastQueue(): void {
 
 function closeToastWindow(showQueued = true): void {
   activeToast = null;
+  preview = null;
+  feedback = null;
   if (toastWindow && !toastWindow.isDestroyed()) {
     toastWindow.hide();
   }
@@ -449,7 +829,7 @@ function closeToastWindow(showQueued = true): void {
   }
 }
 
-function enqueueOrShowToast(payload: ToastPayload): void {
+function enqueueOrShowToast(payload: QueuedToast): void {
   if (overlayState.active || activeToast) {
     if (
       activeToast?.eventId !== payload.eventId &&
@@ -463,38 +843,46 @@ function enqueueOrShowToast(payload: ToastPayload): void {
   showToastWindow(payload);
 }
 
-function startEventOverlay(eventId: string): void {
-  const ev = store.getEventById(eventId);
-  if (!ev) return;
+let overlayReady = false;
+let overlayWaiting = false;
+let overlayManual = false;
 
-  // If a different toast is currently displayed, put it back at the front of the queue so it isn't lost
-  if (activeToast && activeToast.eventId !== eventId) {
-    if (!pendingToastQueue.some((t) => t.eventId === activeToast!.eventId)) {
-      pendingToastQueue.unshift(activeToast);
+function getControlOverlayWindow(): BrowserWindow | null {
+  if (primaryOverlayDisplayId !== null) {
+    const win = overlayWindows.get(primaryOverlayDisplayId);
+    if (win && !win.isDestroyed()) return win;
+  }
+  return overlayWindow && !overlayWindow.isDestroyed() ? overlayWindow : null;
+}
+
+function getTargetOverlayDisplays(): Electron.Display[] {
+  const primary = screen.getPrimaryDisplay();
+  if (store.getSettings().overlayScope !== 'all') return [primary];
+  const all = screen.getAllDisplays();
+  return all.length > 0 ? all : [primary];
+}
+
+function hideAllOverlayWindows(): void {
+  for (const win of overlayWindows.values()) {
+    if (!win.isDestroyed()) {
+      win.setClosable(true);
+      win.setFullScreen(false);
+      win.hide();
     }
   }
-  removeEventFromQueue(eventId);
-  closeToastWindow(false);
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    overlayWindow.setClosable(true);
+    overlayWindow.setFullScreen(false);
+    overlayWindow.hide();
+  }
+}
 
-  const isTimed = ev.completion.mode === 'timed';
-  const totalSec =
-    ev.completion.mode === 'timed' ? Math.max(10, ev.completion.durationMin * 60) : 0;
-  const strictMode = isTimed && ev.presentation.style === 'overlay' && ev.presentation.strictMode;
-
-  overlayState = {
-    active: true,
-    eventId: ev.id,
-    remainingSec: totalSec,
-    totalSec,
-    strictMode,
-    characterId: pickRandomCharacterId(),
-  };
-
-  const display = screen.getPrimaryDisplay();
-  const { x, y, width, height } = display.bounds;
-
-  if (!overlayWindow || overlayWindow.isDestroyed()) {
-    overlayWindow = new BrowserWindow({
+function ensureOverlayWindowForDisplay(display: Electron.Display, isControl: boolean, strictMode: boolean): BrowserWindow {
+  const { x, y, width, height } = display.bounds ?? display.workArea;
+  const hash = isControl ? 'overlay' : 'overlay-mirror';
+  let win = overlayWindows.get(display.id);
+  if (!win || win.isDestroyed()) {
+    win = new BrowserWindow({
       x,
       y,
       width,
@@ -514,35 +902,187 @@ function startEventOverlay(eventId: string): void {
         nodeIntegration: false,
       },
     });
-
-    overlayWindow.loadURL(getRendererUrl('overlay'));
-    overlayWindow.once('ready-to-show', () => {
-      overlayWindow?.setAlwaysOnTop(true, 'screen-saver');
-      overlayWindow?.show();
-      overlayWindow?.focus();
-      broadcastState();
+    const createdWin = win;
+    const displayId = display.id;
+    overlayReadyIds.delete(displayId);
+    overlayWindows.set(displayId, createdWin);
+    if (isControl) {
+      overlayWindow = createdWin;
+      overlayReady = false;
+    }
+    createdWin.once('ready-to-show', () => {
+      if (overlayWindows.get(displayId) !== createdWin) return;
+      overlayReadyIds.add(displayId);
+      if (primaryOverlayDisplayId === displayId) overlayReady = true;
+      revealOverlay();
     });
-    overlayWindow.on('close', (e) => {
+    createdWin.loadURL(getRendererUrl(hash));
+    createdWin.on('close', (e) => {
       if (overlayState.active && overlayState.strictMode && !isQuitting) {
         e.preventDefault();
       }
     });
-    overlayWindow.on('closed', () => {
-      overlayWindow = null;
+    createdWin.on('closed', () => {
+      if (overlayWindows.get(displayId) === createdWin) {
+        overlayWindows.delete(displayId);
+        overlayReadyIds.delete(displayId);
+      }
+      if (overlayWindow === createdWin) {
+        overlayWindow = null;
+        overlayReady = false;
+      }
+      if (!isQuitting && overlayState.active && primaryOverlayDisplayId === displayId) {
+        const remaining = Array.from(overlayWindows.keys());
+        if (remaining.length > 0) {
+          migrateOverlayControl(remaining[0]);
+        } else {
+          endEventOverlay('skipped');
+        }
+      }
     });
   } else {
-    overlayWindow.setBounds({ x, y, width, height });
-    overlayWindow.setClosable(!strictMode);
-    overlayWindow.setAlwaysOnTop(true, 'screen-saver');
-    overlayWindow.setFullScreen(true);
-    overlayWindow.show();
-    overlayWindow.focus();
-    broadcastState();
+    win.setBounds({ x, y, width, height });
+    win.setClosable(!strictMode);
+    win.setFullScreen(true);
+    if (isControl) {
+      overlayWindow = win;
+      overlayReady = overlayReadyIds.has(display.id);
+    }
   }
+  return win;
+}
+
+function migrateOverlayControl(newDisplayId: number): void {
+  primaryOverlayDisplayId = newDisplayId;
+  const win = overlayWindows.get(newDisplayId);
+  if (!win || win.isDestroyed()) return;
+  overlayWindow = win;
+  overlayReady = overlayReadyIds.has(newDisplayId);
+  win.loadURL(getRendererUrl('overlay'));
+  win.focus();
+  broadcastState();
+}
+
+function syncOverlayDisplays(): void {
+  if (!overlayState.active) {
+    keepToastOnScreen();
+    broadcastState();
+    return;
+  }
+  keepToastOnScreen();
+  const displays = getTargetOverlayDisplays();
+  const activeIds = new Set(displays.map((d) => d.id));
+  const strictMode = overlayState.strictMode;
+
+  // Remove windows for disconnected displays
+  for (const [id, win] of Array.from(overlayWindows.entries())) {
+    if (!activeIds.has(id)) {
+      overlayWindows.delete(id);
+      overlayReadyIds.delete(id);
+      if (overlayWindow === win) {
+        overlayWindow = null;
+        overlayReady = false;
+      }
+      if (!win.isDestroyed()) {
+        win.setClosable(true);
+        win.setFullScreen(false);
+        win.hide();
+      }
+    }
+  }
+
+  // Ensure control display exists
+  const primaryId = screen.getPrimaryDisplay().id;
+  if (primaryOverlayDisplayId === null || !activeIds.has(primaryOverlayDisplayId)) {
+    primaryOverlayDisplayId = activeIds.has(primaryId) ? primaryId : displays[0].id;
+  }
+
+  for (const d of displays) {
+    const isControl = d.id === primaryOverlayDisplayId;
+    ensureOverlayWindowForDisplay(d, isControl, strictMode);
+  }
+  const controlWin = getControlOverlayWindow();
+  if (controlWin && overlayReadyIds.has(primaryOverlayDisplayId)) {
+    controlWin.loadURL(getRendererUrl('overlay'));
+  }
+  revealOverlay();
+}
+
+function revealOverlay(): void {
+  if (!overlayState.active) return;
+  const control = getControlOverlayWindow();
+  if (!control || !overlayReady) return;
+  overlayWaiting = pause.system || ((pause.userPaused || pause.dnd) && !overlayManual);
+  if (overlayWaiting) return;
+  for (const [id, win] of overlayWindows.entries()) {
+    if (win.isDestroyed() || !overlayReadyIds.has(id)) continue;
+    win.setAlwaysOnTop(true, 'screen-saver');
+    win.show();
+  }
+  control.focus();
+  broadcastState();
+}
+
+function startEventOverlay(eventId: string, manual = true): void {
+  const ev = store.getEventById(eventId);
+  if (!ev) return;
+
+  if (overlayState.active || pause.system || (!manual && (pause.userPaused || pause.dnd))) return;
+  overlayManual = manual;
+  overlayWaiting = true;
+  if (ev.id === BUILTIN_BREAK_ID) idle.clear();
+  const round = getRound(ev);
+
+  // If a different toast is currently displayed, put it back at the front of the queue so it isn't lost
+  if (activeToast && activeToast.eventId !== eventId) {
+    if (!pendingToastQueue.some((t) => t.eventId === activeToast!.eventId)) {
+      pendingToastQueue.unshift(activeToast);
+    }
+  }
+  removeEventFromQueue(eventId);
+  closeToastWindow(false);
+
+  const isTimed = ev.completion.mode === 'timed';
+  const totalSec =
+    ev.completion.mode === 'timed' ? Math.max(10, ev.completion.durationMin * 60) : 0;
+  const strictMode = isTimed && ev.presentation.style === 'overlay' && ev.presentation.strictMode;
+
+  overlayState = {
+    active: true,
+    remainingSec: totalSec,
+    totalSec,
+    strictMode,
+    ...round,
+    displayId: ++sequence,
+  };
+
+  const displays = getTargetOverlayDisplays();
+  const primary = screen.getPrimaryDisplay();
+  const controlDisplay = displays.find((d) => d.id === primary.id) ?? displays[0];
+  primaryOverlayDisplayId = controlDisplay.id;
+
+  // Hide any leftover windows not in current display set
+  const wantedIds = new Set(displays.map((d) => d.id));
+  for (const [id, win] of overlayWindows.entries()) {
+    if (!wantedIds.has(id) && !win.isDestroyed()) {
+      win.setClosable(true);
+      win.setFullScreen(false);
+      win.hide();
+    }
+  }
+
+  for (const d of displays) {
+    ensureOverlayWindowForDisplay(d, d.id === controlDisplay.id, strictMode);
+  }
+  revealOverlay();
 }
 
 function resetEventAfterResolution(ev: ReminderEvent, snoozeMinutes?: number): void {
   if (snoozeMinutes && snoozeMinutes > 0) {
+    snoozes.set(ev.id, (snoozes.get(ev.id) ?? 0) + 1);
+    const preSec = getPreviewSeconds(ev);
+    if (preSec > 0 && snoozeMinutes * 60 > preSec) warned.delete(ev.id);
+    else warned.add(ev.id);
     if (ev.schedule.type === 'interval') {
       intervalRemainingMap.set(ev.id, snoozeMinutes * 60);
       snoozedUntilMap.delete(ev.id);
@@ -552,13 +1092,14 @@ function resetEventAfterResolution(ev: ReminderEvent, snoozeMinutes?: number): v
     return;
   }
 
+  forgetRound(ev.id);
   snoozedUntilMap.delete(ev.id);
   if (ev.schedule.type === 'interval') {
     intervalRemainingMap.set(ev.id, ev.schedule.intervalMin * 60);
   }
 }
 
-function endEventOverlay(status: 'completed' | 'skipped', snoozeMinutes?: number): void {
+function endEventOverlay(status: 'completed' | 'skipped', snoozeMinutes?: number): boolean {
   const eventId = overlayState.eventId;
   const ev = eventId ? store.getEventById(eventId) : undefined;
   const elapsedSec =
@@ -570,19 +1111,11 @@ function endEventOverlay(status: 'completed' | 'skipped', snoozeMinutes?: number
     if (snoozeMinutes && snoozeMinutes > 0) {
       resetEventAfterResolution(ev, snoozeMinutes);
     } else {
-      if (ev.completion.mode === 'timed') {
-        store.addEventLog(
-          ev.id,
-          status,
-          status === 'completed' ? overlayState.totalSec : elapsedSec ?? 0
-        );
-      } else if (status === 'completed') {
-        store.addEventLog(ev.id, 'completed');
-      }
-      if (status === 'completed') {
-        celebrateUntil = Date.now() + 4500;
-        celebrateEventId = ev.id;
-      }
+      const saved = status === 'completed'
+        ? recordCompletion(ev, overlayState.totalSec || undefined)
+        : ev.completion.mode !== 'timed' || store.addEventLog(ev.id, 'skipped', elapsedSec ?? 0);
+      // A failed write must never keep a timed overlay locked after its deadline.
+      if (!saved && status === 'completed' && !overlayState.totalSec) return false;
       resetEventAfterResolution(ev);
     }
   }
@@ -594,163 +1127,223 @@ function endEventOverlay(status: 'completed' | 'skipped', snoozeMinutes?: number
     totalSec: 5 * 60,
     strictMode: false,
   };
+  primaryOverlayDisplayId = null;
 
-  if (overlayWindow && !overlayWindow.isDestroyed()) {
-    overlayWindow.setClosable(true);
-    overlayWindow.setFullScreen(false);
-    overlayWindow.hide();
-  }
+  hideAllOverlayWindows();
 
   flushToastQueue();
+  return true;
 }
 
-function dispatchEventTrigger(ev: ReminderEvent, slotKey?: string): void {
+function dispatchEventTrigger(ev: ReminderEvent, slotKey?: string, scheduledAt?: number): void {
   if (slotKey) {
     store.markSlotTriggered(ev.id, slotKey);
   }
   snoozedUntilMap.delete(ev.id);
 
   if (ev.presentation.style === 'overlay') {
-    startEventOverlay(ev.id);
+    startEventOverlay(ev.id, false);
     return;
   }
 
-  enqueueOrShowToast({
-    eventId: ev.id,
-    triggeredAt: Date.now(),
-    slotKey,
-    characterId: pickRandomCharacterId(),
-  });
+  triggerToast(ev.id, slotKey, scheduledAt);
 }
 
 function handleCheckInEvent(eventId: string): RuntimeState {
   const ev = store.getEventById(eventId);
-  if (!ev) return getRuntimeState();
-
-  store.addEventLog(ev.id, 'completed');
-  resetEventAfterResolution(ev);
-  removeEventFromQueue(ev.id);
-  celebrateUntil = Date.now() + 4500;
-  celebrateEventId = ev.id;
-
-  if (overlayState.active && overlayState.eventId === ev.id) {
-    overlayState = {
-      active: false,
-      eventId: null,
-      remainingSec: 0,
-      totalSec: 5 * 60,
-      strictMode: false,
-    };
-    if (overlayWindow && !overlayWindow.isDestroyed()) {
-      overlayWindow.setClosable(true);
-      overlayWindow.setFullScreen(false);
-      overlayWindow.hide();
-    }
-    flushToastQueue();
-  } else if (activeToast?.eventId === ev.id) {
-    closeToastWindow(true);
+  if (!ev || (overlayState.strictMode && overlayState.eventId === eventId)) return getRuntimeState();
+  if (overlayState.eventId === eventId) {
+    endEventOverlay('completed');
   } else {
-    broadcastState();
+    if (!recordCompletion(ev)) return getRuntimeState();
+    resetEventAfterResolution(ev);
+    removeEventFromQueue(ev.id);
+    if (activeToast?.eventId === ev.id) closeToastWindow();
+    else broadcastState();
   }
   return getRuntimeState();
 }
 
+// Synchronous transitions invalidate the display before another IPC can be handled.
+function actOnReminder(sender: Electron.WebContents, id: number, action: ReminderAction): boolean {
+  if (!Number.isSafeInteger(id) || pause.system) return false;
+  const control = getControlOverlayWindow();
+  if (sender === control?.webContents) {
+    if (overlayWaiting || !overlayState.active || overlayState.displayId !== id || overlayState.strictMode) return false;
+    const ev = store.getEventById(overlayState.eventId!);
+    if (!ev) return false;
+    if (action === 'snooze' && canSnooze(ev.id)) endEventOverlay('skipped', ev.presentation.snoozeMinutes);
+    else if (action === 'dismiss') endEventOverlay('skipped');
+    else if (action === 'complete' && !overlayState.totalSec) return endEventOverlay('completed');
+    else return false;
+    return true;
+  }
+  if (sender !== toastWindow?.webContents || overlayState.active) return false;
+  if (preview?.displayId === id && !pause.paused) {
+    const ev = store.getEventById(preview.eventId);
+    if (!ev?.enabled) return false;
+    if (action === 'start') startEventOverlay(ev.id);
+    else if (action === 'snooze' && canSnooze(ev.id, true)) {
+      const round = getRound(ev);
+      postponed.add(ev.id);
+      const minutes = ev.presentation.snoozeMinutes;
+      preview = null;
+      resetEventAfterResolution(ev, minutes);
+      showFeedback(round, 'snooze', pickLine(round.characterId, 'snooze', minutes));
+    } else return false;
+    return true;
+  }
+  const toast = activeToast;
+  if (!toast?.shown || toast.displayId !== id) return false;
+  const ev = store.getEventById(toast.eventId);
+  if (!ev) return false;
+  const timed = ev.completion.mode === 'timed';
+  if (action === 'start' && timed) {
+    startEventOverlay(ev.id);
+  } else if (action === 'complete') {
+    const result = recordCompletion(ev, ev.completion.mode === 'timed' ? ev.completion.durationMin * 60 : undefined);
+    if (!result) return false;
+    resetEventAfterResolution(ev);
+    showFeedback(toast, result.kind, result.quote);
+  } else if (action === 'snooze' && canSnooze(ev.id)) {
+    const minutes = ev.presentation.snoozeMinutes;
+    resetEventAfterResolution(ev, minutes);
+    showFeedback(toast, 'snooze', pickLine(toast.characterId, 'snooze', minutes));
+  } else if (action === 'dismiss') {
+    if (timed && !store.addEventLog(ev.id, 'skipped', 0)) return false;
+    resetEventAfterResolution(ev);
+    showFeedback(toast, 'dismiss', '下次见！');
+  } else return false;
+  return true;
+}
+
 function startTimerLoop(): void {
   if (tickInterval) clearInterval(tickInterval);
+  lastOutsideWorkHours = isOutsideWorkHours();
   tickInterval = setInterval(() => {
     const now = new Date();
     const nowMs = now.getTime();
 
+    const expired = pause.expire(nowMs);
+    if (expired) syncPause();
+    const outsideNow = isOutsideWorkHours(now);
+    const workChanged = outsideNow !== lastOutsideWorkHours;
+    if (workChanged) {
+      lastOutsideWorkHours = outsideNow;
+      if (outsideNow && preview) cancelPreview(preview.eventId, true);
+      broadcastState();
+    }
+    if (trayDay !== formatDateKey(now)) broadcastState();
+    if (pause.system) return;
+    const resetBreak = updateIdle(nowMs);
     if (overlayState.active) {
-      if (overlayState.totalSec > 0) {
+      if (!overlayWaiting && overlayState.totalSec > 0) {
         overlayState.remainingSec -= 1;
         if (overlayState.remainingSec <= 0) {
           endEventOverlay('completed');
           return;
         }
-        broadcastState();
+        broadcastState(true);
       }
       return;
     }
-
-    if (paused) return;
-
-    let changed = false;
-    const todayKey = formatDateKey(now);
-    const todayDow = now.getDay();
-
-    for (const ev of store.getEvents()) {
-      if (!ev.enabled) continue;
-      if (isEventQueuedOrActive(ev.id)) continue;
-
-      // 1. Check snooze timer first (applies to daily snoozes)
-      const snoozeTarget = snoozedUntilMap.get(ev.id);
-      if (snoozeTarget !== undefined) {
-        changed = true;
-        if (nowMs >= snoozeTarget) {
-          snoozedUntilMap.delete(ev.id);
-          dispatchEventTrigger(ev);
-          if (overlayState.active) return;
-        }
-        continue;
-      }
-
-      // 2. Interval schedule
-      if (ev.schedule.type === 'interval') {
-        const cur = intervalRemainingMap.get(ev.id) ?? ev.schedule.intervalMin * 60;
-        const next = Math.max(0, cur - 1);
-        intervalRemainingMap.set(ev.id, next);
-        changed = true;
-        if (next <= 0) {
-          dispatchEventTrigger(ev);
-          if (overlayState.active) return;
-        }
-        continue;
-      }
-
-      // 3. Daily fixed-time schedule (15-min grace window against wake-from-sleep storms)
-      const validDays = ev.schedule.weekdays.length > 0 ? ev.schedule.weekdays : ALL_WEEKDAYS;
-      if (validDays.includes(todayDow)) {
-        for (const rawTime of ev.schedule.times) {
-          const normalized = normalizeHHMM(rawTime);
-          if (!normalized) continue;
-          const slotKey = `${todayKey}@${normalized}`;
-          if (store.hasSlotTriggered(ev.id, slotKey)) continue;
-
-          const [hh, mm] = normalized.split(':').map(Number);
-          const slotTimeMs = new Date(
-            now.getFullYear(),
-            now.getMonth(),
-            now.getDate(),
-            hh,
-            mm,
-            0,
-            0
-          ).getTime();
-          const diffMs = nowMs - slotTimeMs;
-
-          if (diffMs >= 0 && diffMs <= DAILY_GRACE_WINDOW_MS) {
-            dispatchEventTrigger(ev, slotKey);
-            changed = true;
-            if (overlayState.active) return;
-            break;
-          }
-        }
-      }
-      // Keep daily countdown labels updating smoothly every second
-      changed = true;
-    }
-
-    if (celebrateUntil > 0 && nowMs > celebrateUntil) {
-      celebrateUntil = 0;
-      celebrateEventId = null;
-      changed = true;
-    }
-
-    if (changed) {
-      broadcastState();
-    }
+    if (!pause.paused) checkDue(now, !expired, resetBreak);
   }, 1000);
+}
+
+function checkDue(now: Date, tick: boolean, resetBreak = false): void {
+  const nowMs = now.getTime();
+  let changed = resetBreak;
+  const todayKey = formatDateKey(now);
+  const todayDow = now.getDay();
+  const outsideWork = isOutsideWorkHours(now);
+
+  const alerts: { ev: ReminderEvent; seconds: number }[] = [];
+  for (const ev of store.getEvents()) {
+    if (!ev.enabled) continue;
+    if (isEventQueuedOrActive(ev.id)) continue;
+    if (ev.id === BUILTIN_BREAK_ID && (idle.frozen || resetBreak)) {
+      changed = true;
+      continue;
+    }
+
+    // 1. Check snooze timer first (applies to daily snoozes)
+    const snoozeTarget = snoozedUntilMap.get(ev.id);
+    if (snoozeTarget !== undefined) {
+      changed = true;
+      if (nowMs >= snoozeTarget) {
+        snoozedUntilMap.delete(ev.id);
+        dispatchEventTrigger(ev);
+        if (overlayState.active) return;
+      }
+      continue;
+    }
+
+    // 2. Interval schedule (frozen during non-work hours when enabled)
+    if (ev.schedule.type === 'interval') {
+      if (outsideWork) {
+        cancelPreview(ev.id, true);
+        continue;
+      }
+      const cur = intervalRemainingMap.get(ev.id) ?? ev.schedule.intervalMin * 60;
+      const next = Math.max(0, cur - (tick ? 1 : 0));
+      intervalRemainingMap.set(ev.id, next);
+      changed = true;
+      const preSec = getPreviewSeconds(ev);
+      if (preSec > 0 && next > 0 && next <= preSec) alerts.push({ ev, seconds: next });
+      if (next <= 0) {
+        dispatchEventTrigger(ev);
+        if (overlayState.active) return;
+      }
+      continue;
+    }
+
+    // 3. Daily fixed-time schedule (15-min grace window against wake-from-sleep storms)
+    const validDays = ev.schedule.weekdays.length > 0 ? ev.schedule.weekdays : ALL_WEEKDAYS;
+    if (validDays.includes(todayDow)) {
+      for (const rawTime of ev.schedule.times) {
+        const normalized = normalizeHHMM(rawTime);
+        if (!normalized) continue;
+        const slotKey = `${todayKey}@${normalized}`;
+        if (store.hasSlotTriggered(ev.id, slotKey)) continue;
+
+        const [hh, mm] = normalized.split(':').map(Number);
+        const slotTimeMs = new Date(
+          now.getFullYear(),
+          now.getMonth(),
+          now.getDate(),
+          hh,
+          mm,
+          0,
+          0
+        ).getTime();
+        const diffMs = nowMs - slotTimeMs;
+
+        if (diffMs >= 0 && diffMs <= DAILY_GRACE_WINDOW_MS) {
+          dispatchEventTrigger(ev, slotKey, slotTimeMs);
+          changed = true;
+          if (overlayState.active) return;
+          break;
+        }
+      }
+    }
+    // Keep daily countdown labels updating smoothly every second
+    changed = true;
+  }
+
+  alerts.sort((a, b) => a.seconds - b.seconds);
+  for (const { ev, seconds } of alerts) updatePreview(ev, seconds);
+
+  if (celebrateUntil > 0 && nowMs > celebrateUntil) {
+    celebration = undefined;
+    celebrateUntil = 0;
+    celebrateEventId = null;
+    changed = true;
+  }
+
+  if (changed) {
+    broadcastState(true);
+  }
 }
 
 function applyLaunchAtStartup(enabled: boolean): void {
@@ -850,6 +1443,8 @@ function setupAutoUpdater(): void {
 }
 
 function cleanupDisabledOrDeletedEvent(eventId: string): void {
+  if (eventId === BUILTIN_BREAK_ID) idle.clear();
+  forgetRound(eventId);
   intervalRemainingMap.delete(eventId);
   snoozedUntilMap.delete(eventId);
   removeEventFromQueue(eventId);
@@ -862,37 +1457,284 @@ function cleanupDisabledOrDeletedEvent(eventId: string): void {
       totalSec: 5 * 60,
       strictMode: false,
     };
-    if (overlayWindow && !overlayWindow.isDestroyed()) {
-      overlayWindow.setClosable(true);
-      overlayWindow.setFullScreen(false);
-      overlayWindow.hide();
+    primaryOverlayDisplayId = null;
+    hideAllOverlayWindows();
+  }
+
+  if (activeToast?.eventId === eventId) closeToastWindow();
+  else flushToastQueue();
+}
+
+const MAX_CHAR_IMAGE_BYTES = 2 * 1024 * 1024;
+const MAX_CHAR_IMAGE_DIM = 1024;
+const ALLOWED_IMAGE_EXTS = new Set(['.png', '.webp', '.jpg', '.jpeg']);
+
+function getCharactersRootDir(): string {
+  return path.join(app.getPath('userData'), 'characters');
+}
+
+function sniffImageExt(buf: Buffer): '.png' | '.webp' | '.jpg' | null {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return '.png';
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return '.jpg';
+  }
+  if (
+    buf.length >= 12 &&
+    buf.toString('ascii', 0, 4) === 'RIFF' &&
+    buf.toString('ascii', 8, 12) === 'WEBP'
+  ) {
+    return '.webp';
+  }
+  return null;
+}
+
+function parseWebpSize(buf: Buffer): { width: number; height: number } | null {
+  if (buf.length < 30) return null;
+  if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WEBP') return null;
+  const riffSize = buf.readUInt32LE(4) + 8;
+  if (riffSize > buf.length) return null;
+  const chunk = buf.toString('ascii', 12, 16);
+  if (chunk === 'VP8X') {
+    const width = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+    const height = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  if (chunk === 'VP8L' && buf.length >= 25 && buf[20] === 0x2f) {
+    const bits = buf.readUInt32LE(21);
+    const width = (bits & 0x3fff) + 1;
+    const height = ((bits >> 14) & 0x3fff) + 1;
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  if (chunk === 'VP8 ' && buf.length >= 30 && buf[23] === 0x9d && buf[24] === 0x01 && buf[25] === 0x2a) {
+    const width = buf.readUInt16LE(26) & 0x3fff;
+    const height = buf.readUInt16LE(28) & 0x3fff;
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  return null;
+}
+
+function saveValidatedCharacterImage(charId: string, pose: CharacterPose, srcPath: string): { filename?: string; error?: string } {
+  if (!srcPath || typeof srcPath !== 'string') return { error: '无效的图片路径' };
+  const ext = path.extname(srcPath).toLowerCase();
+  if (!ALLOWED_IMAGE_EXTS.has(ext)) return { error: '仅支持 PNG / WebP / JPEG 图片' };
+  let raw: Buffer;
+  try {
+    const stat = fs.statSync(srcPath);
+    if (!stat.isFile() || stat.size === 0) return { error: '文件为空或不存在' };
+    if (stat.size > MAX_CHAR_IMAGE_BYTES) return { error: '单张图片不能超过 2 MB' };
+    raw = fs.readFileSync(srcPath);
+  } catch {
+    return { error: '无法读取所选图片文件' };
+  }
+  const sniffed = sniffImageExt(raw);
+  if (!sniffed) return { error: '文件内容不是有效的 PNG / WebP / JPEG 图片' };
+
+  let outputBuf = raw;
+  let outExt: string = sniffed;
+  if (sniffed === '.webp') {
+    // Electron's nativeImage only decodes PNG/JPEG, while Chromium renders WebP natively.
+    const size = parseWebpSize(raw);
+    if (!size) return { error: 'WebP 图片头无效或已损坏，请更换文件' };
+    if (size.width > 4096 || size.height > 4096) return { error: 'WebP 图片分辨率过大（请 ≤ 4096px）' };
+  } else {
+    try {
+      const img = nativeImage.createFromBuffer(raw);
+      if (img.isEmpty()) return { error: '图片无法解码，请更换文件' };
+      const size = img.getSize();
+      if (size.width > MAX_CHAR_IMAGE_DIM || size.height > MAX_CHAR_IMAGE_DIM) {
+        const resized =
+          size.width >= size.height
+            ? img.resize({ width: MAX_CHAR_IMAGE_DIM, quality: 'good' })
+            : img.resize({ height: MAX_CHAR_IMAGE_DIM, quality: 'good' });
+        outputBuf = resized.toPNG();
+        outExt = '.png';
+      }
+    } catch {
+      return { error: '图片解析失败，请更换文件' };
     }
   }
 
-  if (activeToast?.eventId === eventId) {
-    closeToastWindow(true);
-    return;
-  }
-  broadcastState();
+  const root = path.resolve(getCharactersRootDir());
+  const dir = path.resolve(root, charId);
+  if (!dir.startsWith(root + path.sep)) return { error: '非法角色目录' };
+  fs.mkdirSync(dir, { recursive: true });
+  const filename = `${pose}${outExt}`;
+  const dest = path.resolve(dir, filename);
+  if (!dest.startsWith(dir + path.sep)) return { error: '非法目标路径' };
+  fs.writeFileSync(dest, outputBuf);
+  return { filename };
+}
+
+function registerCustomAssetProtocol(): void {
+  if (!protocol?.handle) return;
+  protocol.handle('sip-asset', (req) => {
+    try {
+      const url = new URL(req.url);
+      if (url.hostname !== 'character') return new Response('Not Found', { status: 404 });
+      const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
+      if (parts.length !== 2) return new Response('Bad Request', { status: 400 });
+      const [charId, filename] = parts;
+      if (!/^[a-zA-Z0-9_-]{2,48}$/.test(charId) || !/^[a-zA-Z0-9_.-]+\.(png|webp|jpg|jpeg)$/i.test(filename) || filename.includes('..')) {
+        return new Response('Forbidden', { status: 403 });
+      }
+      const root = path.resolve(getCharactersRootDir());
+      const target = path.resolve(root, charId, filename);
+      if (!target.startsWith(root + path.sep) || !fs.existsSync(target)) {
+        return new Response('Not Found', { status: 404 });
+      }
+      const ext = path.extname(target).toLowerCase();
+      const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+      const data = fs.readFileSync(target);
+      return new Response(data, { headers: { 'Content-Type': mime } });
+    } catch {
+      return new Response('Internal Error', { status: 500 });
+    }
+  });
 }
 
 function registerIpcHandlers(): void {
   ipcMain.handle('state:get', () => getRuntimeState());
+  ipcMain.handle('displays:list', () => listDisplays());
 
-  ipcMain.handle('timer:toggle-pause', () => {
-    paused = !paused;
-    broadcastState();
+  ipcMain.handle('timer:toggle-pause', (_e, requested?: boolean) => {
+    const shouldPause = typeof requested === 'boolean' ? requested : !pause.userPaused;
+    setUserPause(shouldPause ? 'indefinite' : null);
     return getRuntimeState();
   });
 
   ipcMain.handle('settings:update', (_e, partial: Partial<AppSettings>) => {
     const prev = store.getSettings();
     const next = store.updateSettings(partial);
+    if (prev.idleBreakEnabled !== next.idleBreakEnabled || prev.idleBreakMinutes !== next.idleBreakMinutes) {
+      idle.clear();
+      updateIdle(Date.now(), true);
+    }
+    if (prev.dndSyncEnabled !== next.dndSyncEnabled) {
+      dndWatcher.setEnabled(next.dndSyncEnabled);
+    }
+    if (prev.workHoursEnabled !== next.workHoursEnabled || JSON.stringify(prev.workHours) !== JSON.stringify(next.workHours)) {
+      lastOutsideWorkHours = isOutsideWorkHours();
+      if (lastOutsideWorkHours && preview) cancelPreview(preview.eventId, true);
+    }
     if (partial.launchAtStartup !== undefined && partial.launchAtStartup !== prev.launchAtStartup) {
       applyLaunchAtStartup(next.launchAtStartup);
     }
     broadcastState();
     return getRuntimeState();
+  });
+
+  // Custom Characters
+  ipcMain.handle('character:pick-image', async () => {
+    const res = await dialog.showOpenDialog({
+      title: '选择角色图片（PNG / WebP / JPEG，≤ 2 MB）',
+      properties: ['openFile'],
+      filters: [{ name: 'Images', extensions: ['png', 'webp', 'jpg', 'jpeg'] }],
+    });
+    if (res.canceled || !res.filePaths?.[0]) return { canceled: true };
+    const fp = res.filePaths[0];
+    try {
+      const stat = fs.statSync(fp);
+      if (stat.size > MAX_CHAR_IMAGE_BYTES) {
+        return { canceled: false, error: '单张图片不能超过 2 MB' };
+      }
+      const raw = fs.readFileSync(fp);
+      if (!sniffImageExt(raw)) {
+        return { canceled: false, error: '文件内容不是有效的 PNG / WebP / JPEG 图片' };
+      }
+    } catch {
+      return { canceled: false, error: '无法读取所选文件' };
+    }
+    return { canceled: false, filePath: fp };
+  });
+
+  ipcMain.handle('character:import', (_e, input: CustomCharacterImportInput) => {
+    const zhName = (input?.zhName ?? '').trim().slice(0, 16);
+    if (!zhName) return { ok: false, error: '请填写角色名称', state: getRuntimeState() };
+    const idlePath = input?.poseFiles?.idle;
+    if (!idlePath) return { ok: false, error: '请先选择待机图（idle）', state: getRuntimeState() };
+
+    const id = 'custom-' + crypto.randomUUID().slice(0, 8);
+    const savedPoses: Partial<Record<CharacterPose, string>> = {};
+    const charDir = path.resolve(getCharactersRootDir(), id);
+    try {
+      for (const pose of CHARACTER_POSES) {
+        const srcPath = input.poseFiles?.[pose];
+        if (!srcPath) continue;
+        const result = saveValidatedCharacterImage(id, pose, srcPath);
+        if (result.error || !result.filename) {
+          throw new Error(`${pose}: ${result.error ?? '保存失败'}`);
+        }
+        savedPoses[pose] = result.filename;
+      }
+      if (!savedPoses.idle) throw new Error('待机图保存失败');
+      const colors = deriveThemeColors(input.bg);
+      const meta: CustomCharacterMeta = {
+        id,
+        name: (input.name ?? '').trim().slice(0, 24) || zhName,
+        zhName,
+        ...colors,
+        includeInAuto: input.includeInAuto !== false,
+        poses: savedPoses,
+        createdAt: Date.now(),
+      };
+      store.addCustomCharacter(meta);
+      broadcastState();
+      return { ok: true, state: getRuntimeState() };
+    } catch (err) {
+      if (fs.existsSync(charDir)) {
+        try { fs.rmSync(charDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+      return { ok: false, error: err instanceof Error ? err.message : '导入失败', state: getRuntimeState() };
+    }
+  });
+
+  ipcMain.handle('character:update', (_e, id: string, patch: CustomCharacterUpdateInput) => {
+    const existing = store.getCustomCharacterById(id);
+    if (!existing) return { ok: false, error: '未找到该自定义角色', state: getRuntimeState() };
+    const poseUpdates: Partial<Record<CharacterPose, string>> = {};
+    if (patch.poseFiles) {
+      for (const pose of CHARACTER_POSES) {
+        const srcPath = patch.poseFiles[pose];
+        if (!srcPath) continue;
+        const res = saveValidatedCharacterImage(id, pose, srcPath);
+        if (res.error || !res.filename) {
+          return { ok: false, error: res.error ?? '图片更新失败', state: getRuntimeState() };
+        }
+        poseUpdates[pose] = res.filename;
+      }
+    }
+    const colorPatch = patch.bg ? deriveThemeColors(patch.bg) : {};
+    store.updateCustomCharacter(id, {
+      zhName: patch.zhName ? patch.zhName.trim().slice(0, 16) : existing.zhName,
+      name: patch.name ? patch.name.trim().slice(0, 24) : existing.name,
+      includeInAuto: patch.includeInAuto !== undefined ? patch.includeInAuto : existing.includeInAuto,
+      ...colorPatch,
+      poses: Object.keys(poseUpdates).length ? poseUpdates : undefined,
+    });
+    broadcastState();
+    return { ok: true, state: getRuntimeState() };
+  });
+
+  ipcMain.handle('character:delete', (_e, id: string, fallbackToAuto = false) => {
+    const referenced = store.getEventsReferencingCharacter(id);
+    if (referenced.length > 0 && !fallbackToAuto) {
+      return { ok: false, referencedEvents: referenced, state: getRuntimeState() };
+    }
+    const result = store.deleteCustomCharacter(id, fallbackToAuto);
+    if (result.removed) {
+      for (const [eventId, round] of Array.from(rounds.entries())) {
+        if (round.characterId === id) forgetRound(eventId);
+      }
+      const root = path.resolve(getCharactersRootDir());
+      const charDir = path.resolve(root, id);
+      if (charDir.startsWith(root + path.sep) && fs.existsSync(charDir)) {
+        try { fs.rmSync(charDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+      broadcastState();
+    }
+    return { ok: result.removed, referencedEvents: result.referencedEvents, state: getRuntimeState() };
   });
 
   // Event CRUD
@@ -913,14 +1755,17 @@ function registerIpcHandlers(): void {
       return getRuntimeState();
     }
 
-    const scheduleChanged =
-      !prev ||
-      prev.schedule.type !== updated.schedule.type ||
-      (prev.schedule.type === 'interval' &&
-        updated.schedule.type === 'interval' &&
-        prev.schedule.intervalMin !== updated.schedule.intervalMin);
-
-    if (scheduleChanged || (prev && !prev.enabled && updated.enabled)) {
+    cancelPreview(id, true);
+    if (prev?.visual.characterId !== updated.visual.characterId && !isEventQueuedOrActive(id)) {
+      const round = rounds.get(id);
+      if (round) {
+        round.characterId = updated.visual.characterId === 'auto' ? pickRandomCharacterId() : updated.visual.characterId;
+        round.quote = promptFor(updated, round.characterId);
+      }
+    }
+    const scheduleChanged = JSON.stringify(prev?.schedule) !== JSON.stringify(updated.schedule);
+    if (scheduleChanged || !prev?.enabled) {
+      removeEventFromQueue(id);
       initEventTimer(updated);
     }
 
@@ -960,6 +1805,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('event:reset-builtin', (_e, id: string) => {
     const reset = store.resetBuiltInEvent(id);
     if (reset) {
+      removeEventFromQueue(id);
       initEventTimer(reset);
       broadcastState();
     }
@@ -967,7 +1813,8 @@ function registerIpcHandlers(): void {
   });
 
   // Event Runtime Actions
-  ipcMain.handle('event:check-in', (_e, eventId: string) => handleCheckInEvent(eventId));
+  ipcMain.handle('event:check-in', (e, eventId: string) =>
+    e.sender === mainWindow?.webContents ? handleCheckInEvent(eventId) : getRuntimeState());
 
   ipcMain.handle('event:undo-last', (_e, eventId: string) => {
     store.undoLastEventLogToday(eventId);
@@ -978,117 +1825,28 @@ function registerIpcHandlers(): void {
   ipcMain.handle('event:reset-timer', (_e, eventId: string) => {
     const ev = store.getEventById(eventId);
     if (ev) {
+      removeEventFromQueue(eventId);
       initEventTimer(ev);
       broadcastState();
     }
     return getRuntimeState();
   });
 
-  ipcMain.handle('event:start-timed', (_e, eventId: string) => {
-    startEventOverlay(eventId);
+  ipcMain.handle('event:start-timed', (e, eventId: string) => {
+    if (e.sender === mainWindow?.webContents) startEventOverlay(eventId);
     return getRuntimeState();
   });
 
-  ipcMain.handle('event:complete-timed', (_e, eventId: string) => {
-    if (overlayState.active && overlayState.eventId === eventId) {
-      endEventOverlay('completed');
-      return getRuntimeState();
-    }
-    const ev = store.getEventById(eventId);
-    if (ev) {
-      const durationSec = ev.completion.mode === 'timed' ? ev.completion.durationMin * 60 : undefined;
-      store.addEventLog(ev.id, 'completed', durationSec);
-      resetEventAfterResolution(ev);
-      removeEventFromQueue(ev.id);
-      celebrateUntil = Date.now() + 4500;
-      celebrateEventId = ev.id;
-      if (activeToast?.eventId === ev.id) {
-        closeToastWindow(true);
-      } else {
-        broadcastState();
-      }
-    }
-    return getRuntimeState();
-  });
+  ipcMain.handle('reminder:action', (e, id: number, action: ReminderAction) =>
+    actOnReminder(e.sender, id, action));
 
-  ipcMain.handle('event:skip-timed', (_e, eventId: string) => {
-    if (overlayState.active && overlayState.eventId === eventId) {
-      if (overlayState.strictMode) return getRuntimeState();
-      endEventOverlay('skipped');
-      return getRuntimeState();
-    }
-    const ev = store.getEventById(eventId);
-    if (ev) {
-      if (ev.completion.mode === 'timed') {
-        store.addEventLog(ev.id, 'skipped', 0);
-      }
-      resetEventAfterResolution(ev);
-      removeEventFromQueue(ev.id);
-      if (activeToast?.eventId === ev.id) {
-        closeToastWindow(true);
-      } else {
-        broadcastState();
-      }
-    }
-    return getRuntimeState();
-  });
-
-  // Toast & Overlay Actions
-  ipcMain.handle('toast:snooze', (_e, eventId: string, minutes?: number) => {
-    const ev = store.getEventById(eventId);
-    if (ev) {
-      const snoozeMin = minutes ?? ev.presentation.snoozeMinutes ?? 5;
-      resetEventAfterResolution(ev, snoozeMin);
-    }
-    if (activeToast?.eventId === eventId) {
-      closeToastWindow(true);
-    } else {
-      broadcastState();
-    }
-    return getRuntimeState();
-  });
-
-  ipcMain.handle('toast:dismiss', (_e, eventId: string) => {
-    const ev = store.getEventById(eventId);
-    if (ev) {
-      if (ev.completion.mode === 'timed') {
-        store.addEventLog(ev.id, 'skipped', 0);
-      }
-      resetEventAfterResolution(ev);
-    }
-    if (activeToast?.eventId === eventId) {
-      closeToastWindow(true);
-    } else {
-      broadcastState();
-    }
-    return getRuntimeState();
-  });
-
-  ipcMain.handle('overlay:snooze', (_e, minutes?: number) => {
-    if (overlayState.strictMode) return getRuntimeState();
-    const ev = overlayState.eventId ? store.getEventById(overlayState.eventId) : undefined;
-    const snoozeMin = minutes ?? ev?.presentation.snoozeMinutes ?? 5;
-    endEventOverlay('skipped', snoozeMin);
-    return getRuntimeState();
-  });
-
-  // Preview / Testing
   ipcMain.handle('test:event-toast', (_e, eventId: string) => {
-    const ev = store.getEventById(eventId);
-    if (ev) {
-      showToastWindow({
-        eventId: ev.id,
-        triggeredAt: Date.now(),
-        characterId: pickRandomCharacterId(),
-      });
-    }
+    triggerToast(eventId, undefined, undefined, true);
   });
 
   ipcMain.handle('test:event-overlay', (_e, eventId: string) => {
     const ev = store.getEventById(eventId);
-    if (ev) {
-      startEventOverlay(ev.id);
-    }
+    if (ev) startEventOverlay(ev.id);
   });
 
   // Logs & Data
@@ -1171,26 +1929,33 @@ if (!gotTheLock) {
 } else {
   app.on('second-instance', (_event, argv) => {
     if (argv.includes('--test-water')) {
-      showToastWindow({
-        eventId: BUILTIN_WATER_ID,
-        triggeredAt: Date.now(),
-        characterId: pickRandomCharacterId(),
-      });
+      triggerToast(BUILTIN_WATER_ID);
       return;
     }
     if (argv.includes('--test-break')) {
-      showToastWindow({
-        eventId: BUILTIN_BREAK_ID,
-        triggeredAt: Date.now(),
-        characterId: pickRandomCharacterId(),
-      });
+      triggerToast(BUILTIN_BREAK_ID);
       return;
     }
     showMainWindow();
   });
 
   app.whenReady().then(() => {
-    store = new LocalStore();
+    try {
+      store = new LocalStore();
+    } catch (error) {
+      dialog.showErrorBox('无法安全打开提醒数据', '为保护原始数据，应用已停止启动。请检查数据文件及目录权限。\\n' + String(error));
+      app.quit();
+      return;
+    }
+    powerMonitor.on('lock-screen', onLock);
+    powerMonitor.on('unlock-screen', onUnlock);
+    powerMonitor.on('suspend', onSuspend);
+    powerMonitor.on('resume', onResume);
+    screen.on('display-added', syncOverlayDisplays);
+    screen.on('display-removed', syncOverlayDisplays);
+    screen.on('display-metrics-changed', syncOverlayDisplays);
+    registerCustomAssetProtocol();
+    dndWatcher.setEnabled(store.getSettings().dndSyncEnabled);
     syncAllEventTimers();
 
     tray = new Tray(createTrayIcon());
@@ -1204,25 +1969,9 @@ if (!gotTheLock) {
     startTimerLoop();
 
     if (process.argv.includes('--test-water')) {
-      setTimeout(
-        () =>
-          showToastWindow({
-            eventId: BUILTIN_WATER_ID,
-            triggeredAt: Date.now(),
-            characterId: pickRandomCharacterId(),
-          }),
-        1200
-      );
+      setTimeout(() => triggerToast(BUILTIN_WATER_ID), 1200);
     } else if (process.argv.includes('--test-break')) {
-      setTimeout(
-        () =>
-          showToastWindow({
-            eventId: BUILTIN_BREAK_ID,
-            triggeredAt: Date.now(),
-            characterId: pickRandomCharacterId(),
-          }),
-        1200
-      );
+      setTimeout(() => triggerToast(BUILTIN_BREAK_ID), 1200);
     }
 
     // Emergency escape shortcut for strict fullscreen overlay
@@ -1236,6 +1985,14 @@ if (!gotTheLock) {
 
   app.on('before-quit', () => {
     isQuitting = true;
+    powerMonitor.off('lock-screen', onLock);
+    powerMonitor.off('unlock-screen', onUnlock);
+    powerMonitor.off('suspend', onSuspend);
+    powerMonitor.off('resume', onResume);
+    screen.off('display-added', syncOverlayDisplays);
+    screen.off('display-removed', syncOverlayDisplays);
+    screen.off('display-metrics-changed', syncOverlayDisplays);
+    dndWatcher.dispose();
     globalShortcut.unregisterAll();
     if (tickInterval) clearInterval(tickInterval);
     if (updateCheckInterval) clearInterval(updateCheckInterval);

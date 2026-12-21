@@ -235,3 +235,15 @@ body {
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.45);
 }
+
+.toast-nod { animation: toastNod 540ms ease-in-out; }
+.toast-leave { animation: toastLeave 650ms ease-in forwards; }
+
+@keyframes toastNod {
+  40% { transform: translateY(7px) rotate(5deg); }
+}
+
+@keyframes toastLeave {
+  45% { transform: rotate(-7deg); }
+  to { transform: translateY(16px); opacity: 0; }
+}

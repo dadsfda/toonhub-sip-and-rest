@@ -10,18 +10,22 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { CHARACTERS } from '../../shared/characters';
+import { getAllCharacterProfiles } from '../../shared/characters';
 import {
   ALL_WEEKDAYS,
   EVENT_ICON_OPTIONS,
   normalizeHHMM,
+  normalizePreviewSeconds,
+  normalizeSnoozeLimit,
   resolveEventCharacter,
   WEEKDAY_LABELS,
   WORK_WEEKDAYS,
 } from '../../shared/events';
 import {
   CharacterId,
+  CustomCharacterMeta,
   EventIconId,
+  PreviewSeconds,
   ReminderEvent,
   ReminderEventDraft,
 } from '../../shared/types';
@@ -31,6 +35,7 @@ interface EventEditorModalProps {
   mode: 'create' | 'edit';
   initialDraft: ReminderEventDraft;
   editingEvent?: ReminderEvent;
+  customCharacters?: CustomCharacterMeta[];
   onClose: () => void;
   onSave: (draft: ReminderEventDraft) => Promise<void>;
 }
@@ -53,6 +58,7 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
   mode,
   initialDraft,
   editingEvent,
+  customCharacters = [],
   onClose,
   onSave,
 }) => {
@@ -92,6 +98,10 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
     initialDraft.presentation.style
   );
   const [strictMode, setStrictMode] = useState(initialDraft.presentation.strictMode);
+  const [snoozeLimit, setSnoozeLimit] = useState(initialDraft.presentation.snoozeLimit);
+  const [previewSeconds, setPreviewSeconds] = useState<PreviewSeconds>(
+    normalizePreviewSeconds(initialDraft.presentation.previewSeconds)
+  );
   const [snoozeMinutesInput, setSnoozeMinutesInput] = useState(
     String(initialDraft.presentation.snoozeMinutes || 5)
   );
@@ -139,6 +149,8 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
       style: presentationStyle,
       strictMode: presentationStyle === 'overlay' && completionMode === 'timed' && strictMode,
       snoozeMinutes,
+      snoozeLimit,
+      previewSeconds,
     },
     visual: {
       icon,
@@ -150,7 +162,8 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
     updatedAt: Date.now(),
   };
 
-  const previewChar = resolveEventCharacter(previewEvent);
+  const allCharacters = getAllCharacterProfiles(customCharacters);
+  const previewChar = resolveEventCharacter(previewEvent, undefined, customCharacters);
 
   const toggleWeekday = (day: number) => {
     setWeekdays((prev) => {
@@ -579,6 +592,22 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
               </label>
             </div>
 
+            <div className="rounded-2xl bg-black/15 px-3.5 py-3">
+              <label className="flex items-center justify-between gap-3 text-xs font-semibold">
+                每轮最多推迟
+                <select className="rounded-xl bg-white px-3 py-2 text-slate-800"
+                  value={snoozeLimit ?? ''}
+                  onChange={e => setSnoozeLimit(normalizeSnoozeLimit(Number(e.target.value)))}>
+                  <option value="">沿用原规则</option>
+                  {[1, 2, 3].map(n => <option key={n} value={n}>{n} 次</option>)}
+                </select>
+              </label>
+              <p className="mt-2 text-[11px] text-white/80">
+                {snoozeLimit == null ? '预告可推迟一次，普通弹窗和非严格遮罩不限次数。' : '预告、弹窗和非严格遮罩共用本轮次数。'}
+                严格遮罩开始后不能推迟。
+              </p>
+            </div>
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <button
                 type="button"
@@ -609,6 +638,27 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
                 <div className="mt-0.5 text-[11px] text-white/70">强提醒全屏护眼/专注执行，适合休息与拉伸</div>
               </button>
             </div>
+
+            {presentationStyle === 'overlay' && completionMode === 'timed' && scheduleType === 'interval' && (
+              <div className="rounded-2xl bg-black/15 px-3.5 py-3">
+                <label className="flex items-center justify-between gap-3 text-xs font-semibold">
+                  全屏休息提前预告
+                  <select
+                    className="rounded-xl bg-white px-3 py-2 text-slate-800"
+                    value={previewSeconds}
+                    onChange={(e) => setPreviewSeconds(normalizePreviewSeconds(Number(e.target.value)))}
+                  >
+                    <option value={0}>关闭预告</option>
+                    <option value={15}>提前 15 秒</option>
+                    <option value={30}>提前 30 秒</option>
+                    <option value={60}>提前 60 秒</option>
+                  </select>
+                </label>
+                <p className="mt-1.5 text-[11px] text-white/75">
+                  仅作用于间隔型自动全屏计时事件。推迟时长不大于预告时长时将跳过再次预告。
+                </p>
+              </div>
+            )}
 
             {presentationStyle === 'overlay' && completionMode === 'timed' && (
               <label className="flex items-center justify-between rounded-2xl bg-amber-400/15 border border-amber-300/30 px-3.5 py-2.5 cursor-pointer">
@@ -651,7 +701,7 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
                 <span className="text-[11px] font-bold">每次随机</span>
               </button>
 
-              {CHARACTERS.map((c) => (
+              {allCharacters.map((c) => (
                 <button
                   key={c.id}
                   type="button"

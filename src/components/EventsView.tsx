@@ -44,6 +44,8 @@ const BLANK_DRAFT: ReminderEventDraft = {
     style: 'toast',
     strictMode: false,
     snoozeMinutes: 5,
+    snoozeLimit: null,
+    previewSeconds: 30,
   },
   visual: {
     icon: 'bell',
@@ -173,7 +175,7 @@ export const EventsView: React.FC<EventsViewProps> = ({ state, hero }) => {
         {events.map((ev, index) => {
           const rt = state.eventRuntime[ev.id];
           const todayCount = getTodayCompletedCount(state.eventLogs, ev.id);
-          const char = resolveEventCharacter(ev);
+          const char = resolveEventCharacter(ev, undefined, state.customCharacters);
 
           return (
             <div
@@ -248,7 +250,12 @@ export const EventsView: React.FC<EventsViewProps> = ({ state, hero }) => {
                       ) : (
                         <Monitor className="w-3 h-3 text-emerald-200" />
                       )}
-                      <span>{ev.presentation.strictMode ? '严格全屏遮罩' : '全屏遮罩'}</span>
+                      <span>
+                        {ev.presentation.strictMode ? '严格全屏遮罩' : '全屏遮罩'}
+                        {ev.completion.mode === 'timed' && ev.schedule.type === 'interval' && ev.presentation.previewSeconds !== 30
+                          ? `（${ev.presentation.previewSeconds === 0 ? '无预告' : `预告${ev.presentation.previewSeconds}秒`}）`
+                          : ''}
+                      </span>
                     </>
                   ) : (
                     <>
@@ -276,6 +283,12 @@ export const EventsView: React.FC<EventsViewProps> = ({ state, hero }) => {
                 <div className="text-[11px] font-semibold text-white/75">
                   {!ev.enabled ? (
                     <span>已暂停启用</span>
+                  ) : rt?.idle ? (
+                    <span>离席中，返回后重新计时</span>
+                  ) : rt?.workPaused ? (
+                    <span>非工作时段，已冻结</span>
+                  ) : state.paused ? (
+                    <span>{state.pauseLabel}</span>
                   ) : rt?.nextTimeLabel && ev.schedule.type === 'daily' ? (
                     <span>
                       下次提醒：{rt.nextTimeLabel}（{formatCountdown(rt.remainingSec)}）
@@ -368,6 +381,7 @@ export const EventsView: React.FC<EventsViewProps> = ({ state, hero }) => {
           mode={editorState.mode}
           initialDraft={editorState.draft}
           editingEvent={editorState.editingEvent}
+          customCharacters={state.customCharacters}
           onClose={() => setEditorState(null)}
           onSave={async (draft) => {
             if (editorState.mode === 'create') {

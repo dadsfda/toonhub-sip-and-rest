@@ -1,6 +1,8 @@
 import { getCharacterById } from '../../shared/characters';
 import { resolveEventCharacter } from '../../shared/events';
 import {
+  BUILTIN_WATER_ID,
+  CharacterPose,
   CharacterProfile,
   EventLog,
   ReminderEvent,
@@ -176,10 +178,13 @@ export function resolveFocusedEvent(state: RuntimeState): ReminderEvent | undefi
 export interface ActiveHeroContext {
   character: CharacterProfile;
   focusedEvent: ReminderEvent | undefined;
+  urgentEvent: ReminderEvent | undefined;
+  urgentEventIds: string[];
   backdropWord: string;
   quote: string;
   statusLabel: string;
   isCelebrating: boolean;
+  pose: CharacterPose;
 }
 
 export function resolveActiveHero(state: RuntimeState, nowMs: number): ActiveHeroContext {
@@ -192,21 +197,31 @@ export function resolveActiveHero(state: RuntimeState, nowMs: number): ActiveHer
     ? state.events.find((e) => e.id === state.celebrateEventId)
     : focusedEvent;
 
-  // Find the most urgent enabled event (within 180s)
+  // Find enabled events genuinely close to firing (within 30s), excluding paused/idle/work-hours-frozen states
+  const urgentEventIds: string[] = [];
   let urgentEvent: ReminderEvent | undefined;
   let minUrgentSec = Infinity;
-  for (const ev of state.events) {
-    if (!ev.enabled) continue;
-    const rt = state.eventRuntime[ev.id];
-    if (rt && rt.remainingSec !== null && rt.remainingSec <= 180 && rt.remainingSec < minUrgentSec) {
-      minUrgentSec = rt.remainingSec;
-      urgentEvent = ev;
+  if (!state.paused) {
+    for (const ev of state.events) {
+      if (!ev.enabled) continue;
+      const rt = state.eventRuntime[ev.id];
+      if (!rt || rt.idle || rt.workPaused || rt.remainingSec === null) continue;
+      if (rt.remainingSec <= 30) {
+        urgentEventIds.push(ev.id);
+        if (rt.remainingSec < minUrgentSec) {
+          minUrgentSec = rt.remainingSec;
+          urgentEvent = ev;
+        }
+      }
     }
   }
+  const focusedIsUrgent = Boolean(focusedEvent && urgentEventIds.includes(focusedEvent.id));
 
-  let character: CharacterProfile = resolveEventCharacter(focusedEvent);
+  const custom = state.customCharacters ?? [];
+  let character: CharacterProfile = resolveEventCharacter(focusedEvent, undefined, custom);
   let statusLabel = '专注护航中';
   let backdropWord = 'TOONHUB';
+  let pose: CharacterPose = 'idle';
 
   if (focusedEvent) {
     if (goal > 0) {
@@ -220,35 +235,67 @@ export function resolveActiveHero(state: RuntimeState, nowMs: number): ActiveHer
   }
 
   if (state.paused) {
-    character = getCharacterById('bubble-chief');
-    statusLabel = '全部提醒已暂停';
+    // Keep the currently selected event's character instead of forcing bubble-chief
+    character = resolveEventCharacter(focusedEvent, undefined, custom);
+    statusLabel = state.pauseLabel;
     backdropWord = 'PAUSED';
+    pose = 'resting';
   } else if (isCelebrating) {
-    character = resolveEventCharacter(celebratedEvent);
+    character = state.celebration
+      ? getCharacterById(state.celebration.characterId, custom)
+      : resolveEventCharacter(celebratedEvent, undefined, custom);
     statusLabel = `${celebratedEvent?.name ?? '习惯'} 打卡成功`;
     backdropWord = 'DONE +1!';
-  } else if (urgentEvent) {
-    character = resolveEventCharacter(urgentEvent);
-    statusLabel = `即将到点 · ${urgentEvent.name}`;
-    backdropWord = 'SIGNAL ON';
+    const celebratedToday = celebratedEvent
+      ? getTodayCompletedCount(state.eventLogs, celebratedEvent.id)
+      : 0;
+    const celebratedGoal = celebratedEvent?.completion.dailyGoal ?? 0;
+    const celebratedGoalMet =
+      state.celebration?.kind === 'goal' ||
+      (celebratedGoal > 0 && celebratedToday >= celebratedGoal);
+    pose =
+      celebratedEvent?.id === BUILTIN_WATER_ID && !celebratedGoalMet
+        ? 'drinking'
+        : 'celebrate';
   } else if (goalReached) {
-    character = resolveEventCharacter(focusedEvent);
+    character = resolveEventCharacter(focusedEvent, undefined, custom);
     statusLabel = `${focusedEvent?.name ?? '今日目标'} 已达标`;
     backdropWord = 'GOAL DONE!';
+    pose = 'celebrate';
+  } else if (state.outsideWorkHours) {
+    character = resolveEventCharacter(focusedEvent, undefined, custom);
+    statusLabel = state.nextWorkStartAt
+      ? `非工作时段 · ${formatTimeHM(state.nextWorkStartAt)} 恢复间隔提醒`
+      : '非工作时段 · 间隔提醒已冻结';
+    pose = 'resting';
+  } else if (focusedIsUrgent && focusedEvent) {
+    character = resolveEventCharacter(focusedEvent, undefined, custom);
+    statusLabel = `即将到点 · ${focusedEvent.name}`;
+    backdropWord = 'SIGNAL ON';
+    pose = 'idle';
   } else if (focusedEvent) {
-    character = resolveEventCharacter(focusedEvent);
+    character = resolveEventCharacter(focusedEvent, undefined, custom);
     statusLabel = `${focusedEvent.name} · 专注护航中`;
+    pose = 'idle';
   }
 
   let quote = character.focusQuote;
   if (state.paused) {
-    quote = '提醒已暂停，忙完记得叫我恢复信号哦~';
+    quote = state.dndActive && !state.userPaused
+      ? '系统勿扰已开启，结束后自动恢复提醒~'
+      : state.pauseUntil
+      ? '到时间会自动恢复，也可以提前恢复。'
+      : '提醒已暂停，忙完记得叫我恢复信号哦~';
   } else if (isCelebrating) {
-    quote = character.celebrateQuote;
-  } else if (urgentEvent) {
-    quote = urgentEvent.visual.promptText;
+    quote = state.celebration?.quote ?? character.celebrateQuote;
   } else if (goalReached) {
     quote = `太棒了！今日「${focusedEvent?.name}」目标已 100% 达成！`;
+  } else if (state.outsideWorkHours) {
+    quote = state.nextWorkStartAt
+      ? `午休/非工作时段，间隔提醒已冻结（将于 ${formatTimeHM(state.nextWorkStartAt)} 恢复）。固定时间提醒照常运行。`
+      : '当前为非工作时段，间隔提醒已冻结。固定时间提醒照常运行。';
+  } else if (focusedIsUrgent && focusedEvent) {
+    quote = focusedEvent.visual.promptText;
   } else if (focusedEvent?.visual.subText) {
     quote = focusedEvent.visual.subText;
   }
@@ -256,9 +303,12 @@ export function resolveActiveHero(state: RuntimeState, nowMs: number): ActiveHer
   return {
     character,
     focusedEvent,
+    urgentEvent,
+    urgentEventIds,
     backdropWord,
     quote,
     statusLabel,
     isCelebrating,
+    pose,
   };
 }

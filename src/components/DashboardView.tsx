@@ -9,15 +9,8 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import {
-  CheckCircle2,
-  Flame,
-  LayoutGrid,
-  Target,
-  Trash2,
-  TrendingUp,
-  XCircle,
-} from 'lucide-react';
+import { Award, CheckCircle2, Flame, LayoutGrid, Target, Trash2, TrendingUp, XCircle } from 'lucide-react';
+import { computeAchievements } from '../utils/achievements';
 import { ReminderEvent, RuntimeState } from '../../shared/types';
 import {
   ActiveHeroContext,
@@ -137,6 +130,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ state, hero }) => 
         : state.eventLogs;
     return [...filtered].sort((a, b) => b.timestamp - a.timestamp).slice(0, 80);
   }, [state.eventLogs, selectedEvent]);
+
+  const achievements = useMemo(
+    () => computeAchievements(state.eventLogs, events),
+    [state.eventLogs, events]
+  );
 
   return (
     <div
@@ -557,6 +555,46 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ state, hero }) => 
           </>
         )
       )}
+
+      {/* Derived Milestone Badges (Zero Duplicate Rewards) */}
+      <div className="rounded-3xl bg-black/20 border border-white/20 backdrop-blur-md p-5 mb-5">
+        <div className="flex items-center justify-between mb-3">
+          <h3 className="text-sm font-extrabold flex items-center gap-1.5">
+            <Award className="w-4 h-4 text-amber-200" />
+            <span>里程碑徽章</span>
+          </h3>
+          <span className="text-[11px] text-white/75">
+            已解锁 {achievements.filter((a) => a.unlocked).length} / {achievements.length}（随记录实时更新）
+          </span>
+        </div>
+        <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5">
+          {achievements.map((badge) => (
+            <div
+              key={badge.id}
+              className={`rounded-2xl p-3 border text-left transition ${
+                badge.unlocked
+                  ? 'bg-white/20 border-white/50 shadow'
+                  : 'bg-black/15 border-white/10 opacity-75'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1 text-xs font-extrabold">
+                <span className="truncate">{badge.title}</span>
+                <Award className={`w-3.5 h-3.5 shrink-0 ${badge.unlocked ? 'text-amber-200' : 'text-white/40'}`} />
+              </div>
+              <p className="mt-1 text-[10px] text-white/75 line-clamp-1">{badge.description}</p>
+              <div className="mt-2 h-1.5 w-full rounded-full bg-black/25 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-white transition-all duration-500"
+                  style={{ width: `${Math.round((badge.progress / Math.max(1, badge.target)) * 100)}%` }}
+                />
+              </div>
+              <div className="mt-1 text-[10px] text-white/80 font-semibold">
+                {badge.progress} / {badge.target} {badge.unlocked ? '· 已解锁' : ''}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
 
       {/* Detailed Activity Timeline */}
       <div className="rounded-3xl bg-black/20 border border-white/20 backdrop-blur-md p-5">
