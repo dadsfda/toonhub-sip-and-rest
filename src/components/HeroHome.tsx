@@ -9,6 +9,11 @@ import {
   Undo2,
 } from 'lucide-react';
 import { getCharacterById } from '../../shared/characters';
+import {
+  getDailyGoalMax,
+  getEffectiveDailyGoal,
+  isEventStoppedToday,
+} from '../../shared/events';
 import { CharacterId, ReminderEvent, RuntimeState } from '../../shared/types';
 import {
   ActiveHeroContext,
@@ -216,9 +221,40 @@ export const HeroHome: React.FC<HeroHomeProps> = ({ state, hero, onOpenEvents })
           </div>
         </div>
 
-        {/* Right-bottom Primary Focused Event CTA + Undo */}
-        {focusedEvent && (
-          <div className="app-no-drag absolute right-0 bottom-2 z-30 flex items-center gap-2">
+        {/* Right-bottom Primary Focused Event CTA + Undo + Goal Decision */}
+        {focusedEvent && (() => {
+          const focusedEffectiveGoal = getEffectiveDailyGoal(focusedEvent, state.dailyGoalOverrides);
+          const focusedGoalMax = getDailyGoalMax(focusedEvent);
+          const focusedStoppedToday = isEventStoppedToday(focusedEvent, state.dailyGoalOverrides);
+          const canAdd1 = focusedEffectiveGoal > 0 && focusedEffectiveGoal + 1 <= focusedGoalMax;
+          const canAdd2 = focusedEffectiveGoal > 0 && focusedEffectiveGoal + 2 <= focusedGoalMax;
+          return (
+          <div className="app-no-drag absolute right-0 bottom-2 z-30 flex items-center gap-2 flex-wrap justify-end">
+            {focusedStoppedToday && (
+              <div className="flex items-center gap-1.5 rounded-2xl bg-black/30 border border-white/25 backdrop-blur-md px-3 py-1.5">
+                <span className="text-[11px] font-bold text-amber-200 whitespace-nowrap">
+                  {canAdd1 ? '今日已停' : '已达上限'}
+                </span>
+                {canAdd1 && (
+                  <button
+                    onClick={() => window.sipApi.increaseDailyGoalToday(focusedEvent.id, 1)}
+                    className="px-2.5 py-1 rounded-xl bg-white text-slate-900 text-[11px] font-extrabold hover:scale-[1.03] transition whitespace-nowrap"
+                    title="仅今日目标 +1，并继续今日提醒"
+                  >
+                    +1 {focusedEvent.completion.unit}
+                  </button>
+                )}
+                {canAdd2 && (
+                  <button
+                    onClick={() => window.sipApi.increaseDailyGoalToday(focusedEvent.id, 2)}
+                    className="px-2.5 py-1 rounded-xl bg-white/20 hover:bg-white/30 text-white text-[11px] font-extrabold transition whitespace-nowrap"
+                    title="仅今日目标 +2，并继续今日提醒"
+                  >
+                    +2 {focusedEvent.completion.unit}
+                  </button>
+                )}
+              </div>
+            )}
             {focusedEvent.completion.mode === 'check_in' && focusedTodayCount > 0 && (
               <button
                 onClick={() => window.sipApi.undoLastEventLog(focusedEvent.id)}
@@ -237,7 +273,8 @@ export const HeroHome: React.FC<HeroHomeProps> = ({ state, hero, onOpenEvents })
               <span>{focusedEvent.completion.actionLabel}</span>
             </button>
           </div>
-        )}
+          );
+        })()}
       </div>
 
       {/* Bottom Dock: Horizontal Scrollable Event Cards Strip */}
@@ -246,7 +283,8 @@ export const HeroHome: React.FC<HeroHomeProps> = ({ state, hero, onOpenEvents })
           {dockEvents.map((ev) => {
             const rt = state.eventRuntime[ev.id];
             const todayCnt = getTodayCompletedCount(state.eventLogs, ev.id);
-            const goal = ev.completion.dailyGoal;
+            const goal = getEffectiveDailyGoal(ev, state.dailyGoalOverrides);
+            const stoppedToday = Boolean(rt?.goalStoppedToday || isEventStoppedToday(ev, state.dailyGoalOverrides));
             const pct = goal > 0 ? Math.min(100, Math.round((todayCnt / goal) * 100)) : 0;
             const isFocused = focusedEvent?.id === ev.id;
             const isUrgent = hero.urgentEventIds.includes(ev.id);
@@ -288,7 +326,8 @@ export const HeroHome: React.FC<HeroHomeProps> = ({ state, hero, onOpenEvents })
                       {formatCountdown(rt?.remainingSec)}
                     </div>
                     <div className="mt-1 text-[10px] text-white/75">
-                      {rt?.idle ? '离席中，返回后重新计时'
+                      {stoppedToday ? '今日已达标 · 已停止'
+                        : rt?.idle ? '离席中，返回后重新计时'
                         : rt?.workPaused ? '非工作时段，已冻结'
                         : rt?.nextTimeLabel
                         ? `${ev.schedule.type === 'daily' ? '下次' : ''} ${rt.nextTimeLabel}`

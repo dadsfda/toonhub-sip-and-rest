@@ -1,5 +1,9 @@
 import { getCharacterById } from '../../shared/characters';
-import { resolveEventCharacter } from '../../shared/events';
+import {
+  getEffectiveDailyGoal,
+  isEventStoppedToday,
+  resolveEventCharacter,
+} from '../../shared/events';
 import {
   BUILTIN_WATER_ID,
   CharacterPose,
@@ -185,12 +189,17 @@ export interface ActiveHeroContext {
   statusLabel: string;
   isCelebrating: boolean;
   pose: CharacterPose;
+  effectiveDailyGoal: number;
+  goalStoppedToday: boolean;
 }
 
 export function resolveActiveHero(state: RuntimeState, nowMs: number): ActiveHeroContext {
   const focusedEvent = resolveFocusedEvent(state);
   const todayCount = focusedEvent ? getTodayCompletedCount(state.eventLogs, focusedEvent.id) : 0;
-  const goal = focusedEvent?.completion.dailyGoal ?? 0;
+  const goal = focusedEvent ? getEffectiveDailyGoal(focusedEvent, state.dailyGoalOverrides) : 0;
+  const goalStoppedToday = focusedEvent
+    ? isEventStoppedToday(focusedEvent, state.dailyGoalOverrides)
+    : false;
   const goalReached = goal > 0 && todayCount >= goal;
   const isCelebrating = state.celebrateUntil > nowMs;
   const celebratedEvent = state.celebrateEventId
@@ -249,7 +258,9 @@ export function resolveActiveHero(state: RuntimeState, nowMs: number): ActiveHer
     const celebratedToday = celebratedEvent
       ? getTodayCompletedCount(state.eventLogs, celebratedEvent.id)
       : 0;
-    const celebratedGoal = celebratedEvent?.completion.dailyGoal ?? 0;
+    const celebratedGoal = celebratedEvent
+      ? getEffectiveDailyGoal(celebratedEvent, state.dailyGoalOverrides)
+      : 0;
     const celebratedGoalMet =
       state.celebration?.kind === 'goal' ||
       (celebratedGoal > 0 && celebratedToday >= celebratedGoal);
@@ -259,7 +270,9 @@ export function resolveActiveHero(state: RuntimeState, nowMs: number): ActiveHer
         : 'celebrate';
   } else if (goalReached) {
     character = resolveEventCharacter(focusedEvent, undefined, custom);
-    statusLabel = `${focusedEvent?.name ?? '今日目标'} 已达标`;
+    statusLabel = goalStoppedToday
+      ? `${focusedEvent?.name ?? '今日目标'} 已达标 · 今日已停`
+      : `${focusedEvent?.name ?? '今日目标'} 已达标`;
     backdropWord = 'GOAL DONE!';
     pose = 'celebrate';
   } else if (state.outsideWorkHours) {
@@ -289,7 +302,9 @@ export function resolveActiveHero(state: RuntimeState, nowMs: number): ActiveHer
   } else if (isCelebrating) {
     quote = state.celebration?.quote ?? character.celebrateQuote;
   } else if (goalReached) {
-    quote = `太棒了！今日「${focusedEvent?.name}」目标已 100% 达成！`;
+    quote = goalStoppedToday
+      ? `太棒了！今日「${focusedEvent?.name}」已达标并自动停止提醒，明日恢复。`
+      : `太棒了！今日「${focusedEvent?.name}」目标已 100% 达成！`;
   } else if (state.outsideWorkHours) {
     quote = state.nextWorkStartAt
       ? `午休/非工作时段，间隔提醒已冻结（将于 ${formatTimeHM(state.nextWorkStartAt)} 恢复）。固定时间提醒照常运行。`
@@ -310,5 +325,7 @@ export function resolveActiveHero(state: RuntimeState, nowMs: number): ActiveHer
     statusLabel,
     isCelebrating,
     pose,
+    effectiveDailyGoal: goal,
+    goalStoppedToday,
   };
 }

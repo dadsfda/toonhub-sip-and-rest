@@ -39,6 +39,7 @@ const INITIAL_STATE: RuntimeState = {
   settings: DEFAULT_SETTINGS,
   events: createDefaultBuiltInEvents(),
   eventLogs: [],
+  dailyGoalOverrides: {},
   customCharacters: [],
   displays: [],
 };

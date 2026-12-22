@@ -338,12 +338,29 @@ test('指定角色、直接完成和达标提示不重复', () => {
     completion: { ...ev.completion, dailyGoal: 2 },
     visual: { ...ev.visual, characterId: 'sky-runner' },
   });
-  for (const kind of ['completed', 'goal', 'completed']) {
-    call('test:event-toast', rest);
-    assert.ok(act(state().activeToast, 'complete'));
-    assert.equal(state().celebration.characterId, 'sky-runner');
-    assert.equal(state().feedback.kind, kind);
-  }
+  // 1st completion -> normal completed feedback
+  call('test:event-toast', rest);
+  assert.ok(act(state().activeToast, 'complete'));
+  assert.equal(state().celebration.characterId, 'sky-runner');
+  assert.equal(state().feedback.kind, 'completed');
+
+  // 2nd completion -> goal reached toast stays open, event stopped today
+  call('test:event-toast', rest);
+  assert.ok(act(state().activeToast, 'complete'));
+  assert.equal(state().celebration.characterId, 'sky-runner');
+  assert.equal(state().celebration.kind, 'goal');
+  assert.equal(state().activeToast.goalReached, true);
+  assert.equal(state().feedback, null);
+  assert.equal(state().eventRuntime[rest].goalStoppedToday, true);
+  assert.ok(act(state().activeToast, 'dismiss'));
+  assert.equal(state().activeToast, null);
+
+  // 3rd manual completion while already stopped today -> does not repeat goal prompt
+  call('test:event-toast', rest);
+  assert.ok(act(state().activeToast, 'complete'));
+  assert.equal(state().celebration.characterId, 'sky-runner');
+  assert.equal(state().celebration.kind, 'completed');
+  assert.equal(state().feedback.kind, 'completed');
 });
 
 test('写入失败时不显示成功反馈，原操作可以重试', () => {
@@ -648,7 +665,8 @@ test('v2 备份升级保留事件、记录和时间槽，重启仅保留持久�
   const data = legacyData();
   const seed = JSON.stringify(data);
   const s = session({ seed });
-  assert.equal(s.disk().schemaVersion, 4);
+  assert.equal(s.disk().schemaVersion, 5);
+  assert.deepEqual(s.disk().dailyGoalOverrides, {});
   assert.deepEqual(s.disk().eventLogs, data.eventLogs);
   assert.deepEqual(s.disk().triggeredSlots, data.triggeredSlots);
   assert.equal(s.disk().events[1].presentation.snoozeLimit, null);
@@ -672,14 +690,15 @@ test('v2 备份升级保留事件、记录和时间槽，重启仅保留持久�
   assert.equal(s.files.size, 2);
 });
 
-test('v1 直接升级到 v4，保留两类历史记录和备份', () => {
+test('v1 直接升级到 v5，保留两类历史记录和备份', () => {
   const seed = JSON.stringify({
     settings: { waterIntervalMin: 35, useFullscreenOverlay: true },
     waterLogs: [{ id: 'one', timestamp: 1000 }],
     breakLogs: [{ id: 'two', timestamp: 2000, status: 'skipped', durationSec: 5 }],
   });
   const s = session({ seed });
-  assert.equal(s.disk().schemaVersion, 4);
+  assert.equal(s.disk().schemaVersion, 5);
+  assert.deepEqual(s.disk().dailyGoalOverrides, {});
   assert.deepEqual(s.disk().eventLogs.map(e => e.id), ['one', 'two']);
   assert.equal(s.disk().events[0].schedule.intervalMin, 35);
   assert.ok([...s.files.values()].includes(seed));
@@ -767,7 +786,7 @@ test('空闲阈值、位置与推迟上限校验，改名和恢复默认保留�
 });
 
 // Phase 3 tests
-test('v3 升级到 v4 生成备份并补齐第三阶段默认设置', () => {
+test('v3 升级到 v5 生成备份并补齐默认设置', () => {
   const base = legacyData();
   base.schemaVersion = 3;
   base.settings.idleBreakEnabled = true;
@@ -776,7 +795,8 @@ test('v3 升级到 v4 生成备份并补齐第三阶段默认设置', () => {
   for (const ev of base.events) ev.presentation.snoozeLimit = 2;
   const seed = JSON.stringify(base);
   const s = session({ seed });
-  assert.equal(s.disk().schemaVersion, 4);
+  assert.equal(s.disk().schemaVersion, 5);
+  assert.deepEqual(s.disk().dailyGoalOverrides, {});
   assert.equal(s.disk().settings.idleBreakMinutes, 7);
   assert.equal(s.disk().settings.toastPlacement, 'cursor');
   assert.equal(s.disk().settings.dndSyncEnabled, false);
@@ -997,4 +1017,172 @@ test('自定义角色支持导入真实 WebP（绕过 nativeImage 不支持 WebP
   });
   assert.equal(okRes.ok, true);
   assert.equal(okRes.state.customCharacters[0].poses.idle, 'idle.webp');
+});
+
+test('v4 升级到 v5 自动备份并保留事件、记录与自定义字段', () => {
+  const base = legacyData();
+  base.schemaVersion = 4;
+  delete base.dailyGoalOverrides;
+  base.settings.dndSyncEnabled = true;
+  base.customCharacters = [];
+  const seed = JSON.stringify(base);
+  const s = session({ seed });
+  assert.equal(s.disk().schemaVersion, 5);
+  assert.deepEqual(s.disk().dailyGoalOverrides, {});
+  assert.equal(s.disk().settings.dndSyncEnabled, true);
+  assert.deepEqual(s.disk().eventLogs, base.eventLogs);
+  const backup = [...s.files.keys()].find(k => k.includes('.v4-') && k.endsWith('.bak'));
+  assert.equal(s.files.get(backup), seed);
+});
+
+test('达标默认今日停止：Toast 原地停留、+1/+2 仅今日生效、次日自动恢复', () => {
+  const s = session();
+  const ev = s.state().events.find(e => e.id === water);
+  s.call('event:update', water, {
+    schedule: { type: 'interval', intervalMin: 10 },
+    completion: { ...ev.completion, dailyGoal: 2 },
+  });
+  s.call('event:check-in', water);
+  // Trigger interval toast for 2nd cup
+  s.advance(600);
+  assert.equal(s.state().activeToast.eventId, water);
+  assert.equal(s.state().activeToast.goalReached, undefined);
+  assert.ok(s.act(s.state().activeToast, 'complete'));
+
+  // Goal toast stays open across timer ticks; event is already stopped today
+  assert.equal(s.state().activeToast.goalReached, true);
+  assert.equal(s.state().eventRuntime[water].goalStoppedToday, true);
+  assert.equal(s.state().eventRuntime[water].remainingSec, null);
+  s.advance(120);
+  assert.equal(s.state().activeToast.goalReached, true);
+  assert.equal(s.state().eventRuntime[water].goalStoppedToday, true);
+
+  // Add +2 for today only -> base dailyGoal untouched, effectiveDailyGoal becomes 4
+  assert.ok(s.act(s.state().activeToast, 'add_goal_2'));
+  assert.equal(s.state().events.find(e => e.id === water).completion.dailyGoal, 2);
+  assert.equal(s.state().eventRuntime[water].effectiveDailyGoal, 4);
+  assert.equal(s.state().eventRuntime[water].goalStoppedToday, false);
+  assert.equal(s.state().eventRuntime[water].remainingSec, 600);
+  assert.equal(s.state().feedback.kind, 'completed');
+
+  // After feedback clears, reach new goal 4 and choose today stop
+  s.advance(1);
+  assert.equal(s.state().activeToast, null);
+  s.call('event:check-in', water);
+  s.advance(600);
+  assert.equal(s.state().activeToast.eventId, water);
+  assert.ok(s.act(s.state().activeToast, 'complete'));
+  assert.equal(s.state().activeToast.goalReached, true);
+  assert.equal(s.state().eventRuntime[water].goalStoppedToday, true);
+  assert.ok(s.act(s.state().activeToast, 'dismiss'));
+  assert.equal(s.state().activeToast, null);
+  assert.equal(s.state().eventLogs.filter(l => l.eventId === water && l.status === 'skipped').length, 0);
+
+  // Does not fire again today
+  s.advance(1800);
+  assert.equal(s.state().activeToast, null);
+  assert.equal(s.state().eventRuntime[water].goalStoppedToday, true);
+
+  // Cross midnight -> override expires automatically, base goal 2 & interval timer restored
+  s.jump(24 * 3600);
+  s.advance(1);
+  assert.equal(s.state().eventRuntime[water].goalStoppedToday, false);
+  assert.equal(s.state().eventRuntime[water].effectiveDailyGoal, 2);
+  assert.equal(s.state().events.find(e => e.id === water).completion.dailyGoal, 2);
+  assert.ok(s.state().eventRuntime[water].remainingSec > 0);
+});
+
+test('达标 Toast 点击今日停止释放 FIFO 队列，不阻塞其他事件', () => {
+  const s = session();
+  const ev = s.state().events.find(e => e.id === water);
+  s.call('event:update', water, { completion: { ...ev.completion, dailyGoal: 1 } });
+  s.call('test:event-toast', water);
+  s.call('test:event-toast', rest);
+  assert.equal(s.state().activeToast.eventId, water);
+  assert.equal(s.state().pendingToastCount, 1);
+  assert.ok(s.act(s.state().activeToast, 'complete'));
+  assert.equal(s.state().activeToast.goalReached, true);
+  assert.equal(s.state().pendingToastCount, 1);
+  assert.ok(s.act(s.state().activeToast, 'dismiss'));
+  assert.equal(s.state().activeToast.eventId, rest);
+  assert.equal(s.state().pendingToastCount, 0);
+});
+
+test('主界面打卡达标不弹 Toast，托盘打卡达标在空闲时补弹 Toast', () => {
+  const s = session();
+  const ev = s.state().events.find(e => e.id === water);
+  s.call('event:update', water, { completion: { ...ev.completion, dailyGoal: 1 } });
+  s.call('event:check-in', water);
+  assert.equal(s.state().activeToast, null);
+  assert.equal(s.state().eventRuntime[water].goalStoppedToday, true);
+
+  // Undo drops below goal -> resumes reminding
+  s.call('event:undo-last', water);
+  assert.equal(s.state().eventRuntime[water].goalStoppedToday, false);
+  assert.ok(s.state().eventRuntime[water].remainingSec > 0);
+
+  // Tray check-in hits goal while idle -> shows goalReached toast
+  s.choose('喝水提醒');
+  assert.equal(s.state().eventRuntime[water].goalStoppedToday, true);
+  assert.equal(s.state().activeToast.goalReached, true);
+});
+
+test('严格全屏遮罩归零达标先解除锁定再弹达标 Toast，写入失败不停止今日提醒', () => {
+  const s = session();
+  const ev = s.state().events.find(e => e.id === rest);
+  s.call('event:update', rest, {
+    schedule: { type: 'interval', intervalMin: 5 },
+    completion: { ...ev.completion, dailyGoal: 1, durationMin: 1 },
+    presentation: { style: 'overlay', strictMode: true, snoozeMinutes: 1 },
+  });
+  s.advance(300);
+  assert.equal(s.state().overlay.active, true);
+  assert.equal(s.state().overlay.strictMode, true);
+  s.advance(60);
+  assert.equal(s.state().overlay.active, false);
+  assert.equal(s.state().eventRuntime[rest].goalStoppedToday, true);
+  assert.equal(s.state().activeToast.goalReached, true);
+
+  // Write failure test on check-in event
+  const s2 = session();
+  const w = s2.state().events.find(e => e.id === water);
+  s2.call('event:update', water, { completion: { ...w.completion, dailyGoal: 1 } });
+  s2.fail(true);
+  s2.call('event:check-in', water);
+  assert.equal(s2.state().eventRuntime[water].goalStoppedToday, false);
+  assert.equal(s2.state().eventLogs.length, 0);
+});
+
+test('daily 固定时段达标后今日剩余时段不再触发，删除日志/编辑目标/上限保护均正常', () => {
+  const s = session({ now: new Date(2026, 11, 21, 8, 59, 0).getTime() });
+  const ev = s.state().events.find(e => e.id === water);
+  s.call('event:update', water, {
+    schedule: { type: 'daily', times: ['09:00', '09:05'], weekdays: [] },
+    completion: { ...ev.completion, dailyGoal: 1 },
+  });
+  s.advance(60);
+  assert.equal(s.state().activeToast.eventId, water);
+  assert.ok(s.act(s.state().activeToast, 'complete'));
+  assert.ok(s.act(s.state().activeToast, 'dismiss'));
+  assert.equal(s.state().eventRuntime[water].goalStoppedToday, true);
+  // 09:05 must NOT fire because stopped today
+  s.advance(300);
+  assert.equal(s.state().activeToast, null);
+
+  // Delete today log -> stops being stopped today
+  const logId = s.state().eventLogs[0].id;
+  s.call('log:delete', logId);
+  assert.equal(s.state().eventRuntime[water].goalStoppedToday, false);
+
+  // Cap protection: check_in max is 50
+  s.call('event:update', water, { completion: { ...ev.completion, dailyGoal: 49 } });
+  s.call('event:increase-goal-today', water, 5);
+  assert.equal(s.state().eventRuntime[water].effectiveDailyGoal, 50);
+  s.call('event:increase-goal-today', water, 1);
+  assert.equal(s.state().eventRuntime[water].effectiveDailyGoal, 50);
+
+  // Manual edit of dailyGoal clears override
+  s.call('event:update', water, { completion: { ...ev.completion, dailyGoal: 8 } });
+  assert.equal(s.state().eventRuntime[water].effectiveDailyGoal, 8);
+  assert.deepEqual(s.disk().dailyGoalOverrides, {});
 });

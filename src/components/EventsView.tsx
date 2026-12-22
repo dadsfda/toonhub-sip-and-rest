@@ -17,6 +17,9 @@ import {
   EVENT_PRESET_TEMPLATES,
   EventPresetTemplate,
   formatScheduleSummary,
+  getEffectiveDailyGoal,
+  getExtraDailyGoalToday,
+  isEventStoppedToday,
   resolveEventCharacter,
 } from '../../shared/events';
 import { ReminderEvent, ReminderEventDraft, RuntimeState } from '../../shared/types';
@@ -175,6 +178,9 @@ export const EventsView: React.FC<EventsViewProps> = ({ state, hero }) => {
         {events.map((ev, index) => {
           const rt = state.eventRuntime[ev.id];
           const todayCount = getTodayCompletedCount(state.eventLogs, ev.id);
+          const effectiveGoal = getEffectiveDailyGoal(ev, state.dailyGoalOverrides);
+          const extraGoal = getExtraDailyGoalToday(ev, state.dailyGoalOverrides);
+          const stoppedToday = Boolean(rt?.goalStoppedToday || isEventStoppedToday(ev, state.dailyGoalOverrides));
           const char = resolveEventCharacter(ev, undefined, state.customCharacters);
 
           return (
@@ -232,10 +238,14 @@ export const EventsView: React.FC<EventsViewProps> = ({ state, hero }) => {
 
                 <span className="inline-flex items-center gap-1 rounded-xl bg-black/20 border border-white/15 px-2.5 py-1 font-semibold">
                   {ev.completion.mode === 'timed' ? (
-                    <span>时长 {ev.completion.durationMin} 分钟</span>
-                  ) : ev.completion.dailyGoal > 0 ? (
                     <span>
-                      目标 {todayCount}/{ev.completion.dailyGoal} {ev.completion.unit}
+                      时长 {ev.completion.durationMin} 分钟
+                      {effectiveGoal > 0 ? ` · ${todayCount}/${effectiveGoal} ${ev.completion.unit}` : ''}
+                    </span>
+                  ) : effectiveGoal > 0 ? (
+                    <span>
+                      目标 {todayCount}/{effectiveGoal} {ev.completion.unit}
+                      {extraGoal > 0 ? `（含临时+${extraGoal}）` : ''}
                     </span>
                   ) : (
                     <span>今日已打卡 {todayCount} {ev.completion.unit}</span>
@@ -283,6 +293,8 @@ export const EventsView: React.FC<EventsViewProps> = ({ state, hero }) => {
                 <div className="text-[11px] font-semibold text-white/75">
                   {!ev.enabled ? (
                     <span>已暂停启用</span>
+                  ) : stoppedToday ? (
+                    <span>今日已达标，已停止（明日恢复）</span>
                   ) : rt?.idle ? (
                     <span>离席中，返回后重新计时</span>
                   ) : rt?.workPaused ? (

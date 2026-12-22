@@ -6,6 +6,7 @@ import {
   CharacterProfile,
   CustomCharacterMeta,
   DEFAULT_WORK_HOURS,
+  DailyGoalState,
   EventIconId,
   PreviewSeconds,
   ReminderEvent,
@@ -292,6 +293,42 @@ export function formatDateKeyShared(date: Date = new Date()): string {
   const m = String(date.getMonth() + 1).padStart(2, '0');
   const d = String(date.getDate()).padStart(2, '0');
   return `${y}-${m}-${d}`;
+}
+
+export function getDailyGoalMax(event: ReminderEvent): number {
+  return event.completion.mode === 'timed' ? 30 : 50;
+}
+
+export function getEffectiveDailyGoal(
+  event: ReminderEvent,
+  overrides?: Record<string, DailyGoalState>,
+  dateKey: string = formatDateKeyShared()
+): number {
+  const base = event.completion.dailyGoal;
+  if (base <= 0) return 0;
+  const ov = overrides?.[event.id];
+  if (!ov || ov.dateKey !== dateKey) return base;
+  const extra = Number.isFinite(ov.extraGoal) && ov.extraGoal > 0 ? Math.round(ov.extraGoal) : 0;
+  return Math.min(getDailyGoalMax(event), base + extra);
+}
+
+export function getExtraDailyGoalToday(
+  event: ReminderEvent,
+  overrides?: Record<string, DailyGoalState>,
+  dateKey: string = formatDateKeyShared()
+): number {
+  if (event.completion.dailyGoal <= 0) return 0;
+  return Math.max(0, getEffectiveDailyGoal(event, overrides, dateKey) - event.completion.dailyGoal);
+}
+
+export function isEventStoppedToday(
+  event: ReminderEvent,
+  overrides?: Record<string, DailyGoalState>,
+  dateKey: string = formatDateKeyShared()
+): boolean {
+  if (event.completion.dailyGoal <= 0) return false;
+  const ov = overrides?.[event.id];
+  return Boolean(ov && ov.dateKey === dateKey && ov.stopped);
 }
 
 export function normalizeHHMM(raw: string): string | null {

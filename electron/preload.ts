@@ -42,6 +42,9 @@ const api: ElectronAPI = {
   // Event Runtime Actions
   checkInEvent: (eventId: string) => ipcRenderer.invoke('event:check-in', eventId),
   undoLastEventLog: (eventId: string) => ipcRenderer.invoke('event:undo-last', eventId),
+  increaseDailyGoalToday: (eventId: string, delta: number) =>
+    ipcRenderer.invoke('event:increase-goal-today', eventId, delta),
+  stopEventToday: (eventId: string) => ipcRenderer.invoke('event:stop-today', eventId),
   resetEventTimer: (eventId: string) => ipcRenderer.invoke('event:reset-timer', eventId),
   startTimedEventNow: (eventId: string) => ipcRenderer.invoke('event:start-timed', eventId),
   reminderAction: (id, action) => ipcRenderer.invoke('reminder:action', id, action),

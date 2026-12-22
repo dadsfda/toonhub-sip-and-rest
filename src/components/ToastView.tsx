@@ -1,7 +1,12 @@
 import React from 'react';
 import { CheckCircle2, Clock, Sparkles, X } from 'lucide-react';
 import { getCharacterById } from '../../shared/characters';
-import { createBuiltInBreakEvent, createBuiltInWaterEvent } from '../../shared/events';
+import {
+  createBuiltInBreakEvent,
+  createBuiltInWaterEvent,
+  getDailyGoalMax,
+  getEffectiveDailyGoal,
+} from '../../shared/events';
 import { BUILTIN_WATER_ID, CharacterPose, RuntimeState } from '../../shared/types';
 import { getTodayCompletedCount } from '../utils/stats';
 import { EventIcon } from './EventIcon';
@@ -25,10 +30,17 @@ export function ToastView({ state }: { state: RuntimeState }) {
   const original = defaults.find(e => e.id === event.id);
   const timed = completion.mode === 'timed';
   const count = getTodayCompletedCount(state.eventLogs, event.id);
-  const goal = feedback?.kind === 'goal';
+  const effectiveGoal = getEffectiveDailyGoal(event, state.dailyGoalOverrides);
+  const goalMax = getDailyGoalMax(event);
+  const isGoalPrompt = Boolean(activeToast?.goalReached && !feedback && !preview);
+  const canAdd1 = effectiveGoal > 0 && effectiveGoal + 1 <= goalMax;
+  const canAdd2 = effectiveGoal > 0 && effectiveGoal + 2 <= goalMax;
+  const goal = feedback?.kind === 'goal' || isGoalPrompt;
   const dismiss = feedback?.kind === 'dismiss';
   const deferred = feedback?.kind === 'snooze';
-  const pose: CharacterPose = feedback
+  const pose: CharacterPose = isGoalPrompt
+    ? 'celebrate'
+    : feedback
     ? goal
       ? 'celebrate'
       : deferred || dismiss
@@ -40,10 +52,16 @@ export function ToastView({ state }: { state: RuntimeState }) {
   const useQuote = payload.quote && visual.promptText === original?.visual.promptText;
   let title = useQuote ? payload.quote : visual.promptText;
   if (preview) title = `还有 ${preview.seconds} 秒进入全屏休息`;
+  if (isGoalPrompt) title = '今日目标已达成！';
   if (feedback) title = feedback.quote;
-  const detail = failed ? '操作失败，请重试' : preview ? (payload.quote || '请保存工作，准备休息。')
+  const detail = failed ? '操作失败，请重试'
+    : isGoalPrompt
+    ? canAdd1
+      ? `已完成 ${count}/${effectiveGoal} ${completion.unit}，今日提醒已停止`
+      : `已达每日上限 ${goalMax} ${completion.unit}，今日提醒已停止`
+    : preview ? (payload.quote || '请保存工作，准备休息。')
     : visual.subText && visual.subText !== original?.visual.subText ? visual.subText
-    : completion.dailyGoal > 0 ? `今日已完成 ${count} / ${completion.dailyGoal} ${completion.unit}`
+    : effectiveGoal > 0 ? `今日已完成 ${count} / ${effectiveGoal} ${completion.unit}`
     : visual.subText || `今日已完成 ${count} ${completion.unit}`;
 
   return (
@@ -72,14 +90,30 @@ export function ToastView({ state }: { state: RuntimeState }) {
             <h3 className="mt-2 text-sm font-extrabold line-clamp-2 break-all" title={title}>{title}</h3>
             {!feedback && <p role="status" className="mt-1 text-xs line-clamp-2 break-all" title={detail}>{detail}</p>}
           </div>
-          {activeToast && <button disabled={busy} onClick={() => act('dismiss')} title="忽略本次提醒"
+          {activeToast && <button disabled={busy} onClick={() => act('dismiss')} title={isGoalPrompt ? '今日停止提醒（明日恢复）' : '忽略本次提醒'}
             className="rounded-full bg-black/15 p-1 hover:bg-black/30"><X className="w-3.5 h-3.5" /></button>}
         </div>
         {feedback ? (
           <div role="status" className="flex items-center gap-2 text-xs font-bold mb-2">
             {deferred ? <Clock size={18} /> : !dismiss && <CheckCircle2 size={18} />}
-            {deferred ? '已推迟提醒' : dismiss ? '已忽略本次提醒' : `今日已完成 ${count} ${completion.unit}`}
+            {deferred ? '已推迟提醒' : dismiss ? '已忽略本次提醒' : feedback.quote}
           </div>
+        ) : isGoalPrompt ? (
+          <fieldset className="flex items-center gap-1.5 mt-3 min-w-0 disabled:opacity-70" disabled={busy}>
+            {canAdd1 && (
+              <button className={primary} onClick={() => act('add_goal_1')}>
+                <span className="truncate">+1 {completion.unit}</span>
+              </button>
+            )}
+            {canAdd2 && (
+              <button className={secondary} onClick={() => act('add_goal_2')}>
+                <span className="truncate">+2 {completion.unit}</span>
+              </button>
+            )}
+            <button className={canAdd1 ? secondary : primary} onClick={() => act('dismiss')}>
+              <span className="truncate">今日停止</span>
+            </button>
+          </fieldset>
         ) : (
           <fieldset className="flex items-center gap-1.5 mt-3 min-w-0 disabled:opacity-70" disabled={busy}>
             <button className={primary} onClick={() => act(timed ? 'start' : 'complete')}>

@@ -138,6 +138,12 @@ export interface EventLog {
   durationSec?: number;
 }
 
+export interface DailyGoalState {
+  dateKey: string; // "YYYY-MM-DD"
+  extraGoal: number; // >= 0, added to dailyGoal for today only
+  stopped: boolean; // true = stopped for today only, auto-resumes tomorrow
+}
+
 export interface EventRuntimeStatus {
   eventId: string;
   remainingSec: number | null;
@@ -147,9 +153,17 @@ export interface EventRuntimeStatus {
   pending: boolean;
   idle?: boolean;
   workPaused?: boolean;
+  goalStoppedToday?: boolean;
+  effectiveDailyGoal?: number;
 }
 
-export type ReminderAction = 'complete' | 'start' | 'snooze' | 'dismiss';
+export type ReminderAction =
+  | 'complete'
+  | 'start'
+  | 'snooze'
+  | 'dismiss'
+  | 'add_goal_1'
+  | 'add_goal_2';
 
 export interface ReminderRound {
   roundId: number;
@@ -166,6 +180,7 @@ export interface ToastPayload extends ReminderRound {
   manual?: boolean;
   canSnooze?: boolean;
   slotKey?: string;
+  goalReached?: boolean;
 }
 
 export interface Preview extends ReminderRound {
@@ -254,6 +269,7 @@ export interface RuntimeState {
   settings: AppSettings;
   events: ReminderEvent[];
   eventLogs: EventLog[];
+  dailyGoalOverrides: Record<string, DailyGoalState>;
   customCharacters: CustomCharacterMeta[];
   displays: DisplayInfo[];
 }
@@ -328,6 +344,8 @@ export interface ElectronAPI {
   // Event Runtime Actions
   checkInEvent: (eventId: string) => Promise<RuntimeState>;
   undoLastEventLog: (eventId: string) => Promise<RuntimeState>;
+  increaseDailyGoalToday: (eventId: string, delta: number) => Promise<RuntimeState>;
+  stopEventToday: (eventId: string) => Promise<RuntimeState>;
   resetEventTimer: (eventId: string) => Promise<RuntimeState>;
   startTimedEventNow: (eventId: string) => Promise<RuntimeState>;
   reminderAction: (displayId: number, action: ReminderAction) => Promise<boolean>;

@@ -12,6 +12,7 @@ import {
   CustomCharacterMeta,
   DEFAULT_SETTINGS,
   DEFAULT_WORK_HOURS,
+  DailyGoalState,
   EventLog,
   ReminderEvent,
   ReminderEventDraft,
@@ -20,6 +21,9 @@ import {
   createBuiltInBreakEvent,
   createBuiltInWaterEvent,
   createDefaultBuiltInEvents,
+  getDailyGoalMax,
+  getEffectiveDailyGoal as computeEffectiveDailyGoal,
+  isEventStoppedToday as computeEventStoppedToday,
   normalizePreviewSeconds,
   normalizeSnoozeLimit,
   normalizeWorkHours,
@@ -61,13 +65,32 @@ interface LegacyPersistedDataV1 {
   breakLogs?: LegacyBreakLogV1[];
 }
 
-export interface PersistedDataV4 {
-  schemaVersion: 4;
+export interface PersistedDataV5 {
+  schemaVersion: 5;
   settings: AppSettings;
   events: ReminderEvent[];
   eventLogs: EventLog[];
   triggeredSlots: Record<string, string>;
+  dailyGoalOverrides: Record<string, DailyGoalState>;
   customCharacters: CustomCharacterMeta[];
+}
+
+function normalizeDailyGoalOverrides(raw: unknown, today: string = formatDateKey()): Record<string, DailyGoalState> {
+  if (!isRecord(raw)) return {};
+  const out: Record<string, DailyGoalState> = {};
+  for (const [eventId, value] of Object.entries(raw)) {
+    if (!eventId || !isRecord(value)) continue;
+    if (typeof value.dateKey !== 'string' || value.dateKey !== today) continue;
+    const extraGoal =
+      typeof value.extraGoal === 'number' && Number.isFinite(value.extraGoal) && value.extraGoal > 0
+        ? Math.min(50, Math.round(value.extraGoal))
+        : 0;
+    const stopped = value.stopped === true;
+    if (extraGoal > 0 || stopped) {
+      out[eventId] = { dateKey: value.dateKey, extraGoal, stopped };
+    }
+  }
+  return out;
 }
 
 export function formatDateKey(date: Date = new Date()): string {
@@ -146,14 +169,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export class LocalStore {
   private filePath: string;
-  private data: PersistedDataV4;
+  private data: PersistedDataV5;
 
   constructor() {
     this.filePath = path.join(app.getPath('userData'), 'sip-and-rest-data.json');
     this.data = this.load();
   }
 
-  private migrateFromV1(parsed: LegacyPersistedDataV1): PersistedDataV4 {
+  private migrateFromV1(parsed: LegacyPersistedDataV1): PersistedDataV5 {
     const legacySettings = parsed.settings ?? {};
     const now = Date.now();
 
@@ -231,11 +254,12 @@ export class LocalStore {
     };
 
     return {
-      schemaVersion: 4,
+      schemaVersion: 5,
       settings,
       events: [waterEvent, breakEvent],
       eventLogs: migratedLogs,
       triggeredSlots: {},
+      dailyGoalOverrides: {},
       customCharacters: [],
     };
   }
@@ -255,7 +279,7 @@ export class LocalStore {
       .map((ev, idx) => ({ ...ev, order: idx }));
   }
 
-  private readCurrent(parsed: PersistedDataV4): PersistedDataV4 {
+  private readCurrent(parsed: PersistedDataV5): PersistedDataV5 {
     if (!isRecord(parsed.settings) || !Array.isArray(parsed.events) ||
         !Array.isArray(parsed.eventLogs) || !isRecord(parsed.triggeredSlots) ||
         !parsed.eventLogs.every(log => log && typeof log.eventId === 'string' && Number.isFinite(log.timestamp)) ||
@@ -301,17 +325,30 @@ export class LocalStore {
     }));
     const settings = normalizeSettings(parsed.settings);
     if (!events.some(e => e.id === settings.focusedEventId)) settings.focusedEventId = events[0].id;
-    return { ...parsed, schemaVersion: 4, settings, events, customCharacters };
+    const validIds = new Set(events.map(e => e.id));
+    const normalizedOverrides = normalizeDailyGoalOverrides(parsed.dailyGoalOverrides);
+    for (const id of Object.keys(normalizedOverrides)) {
+      if (!validIds.has(id)) delete normalizedOverrides[id];
+    }
+    return {
+      ...parsed,
+      schemaVersion: 5,
+      settings,
+      events,
+      dailyGoalOverrides: normalizedOverrides,
+      customCharacters,
+    };
   }
 
-  private load(): PersistedDataV4 {
+  private load(): PersistedDataV5 {
     if (!fs.existsSync(this.filePath)) {
       return {
-        schemaVersion: 4,
+        schemaVersion: 5,
         settings: { ...DEFAULT_SETTINGS, workHours: DEFAULT_WORK_HOURS.map((r) => ({ ...r, weekdays: [...r.weekdays] })) },
         events: createDefaultBuiltInEvents(),
         eventLogs: [],
         triggeredSlots: {},
+        dailyGoalOverrides: {},
         customCharacters: [],
       };
     }
@@ -320,10 +357,10 @@ export class LocalStore {
     const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
     if (!isRecord(parsed)) throw new Error('数据文件格式错误');
     const version = parsed.schemaVersion;
-    let data: PersistedDataV4;
-    if (version === 2 || version === 3 || version === 4) {
-      data = this.readCurrent(parsed as unknown as PersistedDataV4);
-      if (version === 4) return data;
+    let data: PersistedDataV5;
+    if (version === 2 || version === 3 || version === 4 || version === 5) {
+      data = this.readCurrent(parsed as unknown as PersistedDataV5);
+      if (version === 5) return data;
     } else if ((version === 1 || version === undefined) && !('events' in parsed) &&
         !('eventLogs' in parsed) && (Array.isArray(parsed.waterLogs) || Array.isArray(parsed.breakLogs)
           || (isRecord(parsed.settings) && ['waterIntervalMin', 'waterEnabled', 'breakEnabled', 'breakIntervalMin']
@@ -372,7 +409,7 @@ export class LocalStore {
     }
   }
 
-  getData(): PersistedDataV4 {
+  getData(): PersistedDataV5 {
     return this.data;
   }
 
@@ -487,6 +524,12 @@ export class LocalStore {
       updatedAt: Date.now(),
     };
     this.data.events[idx] = updated;
+    if (
+      prev.completion.dailyGoal !== updated.completion.dailyGoal ||
+      prev.completion.mode !== updated.completion.mode
+    ) {
+      delete this.data.dailyGoalOverrides[id];
+    }
     this.save();
     return updated;
   }
@@ -498,6 +541,7 @@ export class LocalStore {
       .filter((e) => e.id !== id)
       .map((e, idx) => ({ ...e, order: idx }));
     delete this.data.triggeredSlots[id];
+    delete this.data.dailyGoalOverrides[id];
     if (this.data.settings.focusedEventId === id) {
       this.data.settings.focusedEventId = this.data.events[0]?.id ?? BUILTIN_WATER_ID;
     }
@@ -538,6 +582,7 @@ export class LocalStore {
     fresh.order = prev.order;
     fresh.updatedAt = Date.now();
     this.data.events[idx] = fresh;
+    delete this.data.dailyGoalOverrides[id];
     this.save();
     return fresh;
   }
@@ -574,6 +619,7 @@ export class LocalStore {
       const log = this.data.eventLogs[i];
       if (log.eventId === eventId && log.dateKey === today) {
         this.data.eventLogs.splice(i, 1);
+        this.reconcileDailyGoalOverrideAfterRemoval(eventId, today);
         this.save();
         return true;
       }
@@ -581,18 +627,123 @@ export class LocalStore {
     return false;
   }
 
-  deleteEventLog(logId: string): void {
+  deleteEventLog(logId: string): string | undefined {
+    const target = this.data.eventLogs.find((l) => l.id === logId);
     this.data.eventLogs = this.data.eventLogs.filter((l) => l.id !== logId);
+    if (target) {
+      const today = formatDateKey();
+      if (target.dateKey === today) {
+        this.reconcileDailyGoalOverrideAfterRemoval(target.eventId, today);
+      }
+    }
     this.save();
+    return target?.eventId;
   }
 
   clearAllLogs(): void {
     this.data.eventLogs = [];
+    this.data.dailyGoalOverrides = {};
     this.save();
   }
 
-  getTodayEventCount(eventId: string, onlyCompleted = true): number {
-    const today = formatDateKey();
+  private reconcileDailyGoalOverrideAfterRemoval(eventId: string, today: string): void {
+    const ev = this.getEventById(eventId);
+    const ov = this.data.dailyGoalOverrides[eventId];
+    if (!ev || !ov || ov.dateKey !== today) return;
+    const effective = this.getEffectiveDailyGoal(ev, today);
+    const count = this.getTodayEventCount(eventId, true, today);
+    if (ov.stopped && (effective <= 0 || count < effective)) {
+      if (ov.extraGoal > 0) {
+        this.data.dailyGoalOverrides[eventId] = { ...ov, stopped: false };
+      } else {
+        delete this.data.dailyGoalOverrides[eventId];
+      }
+    }
+  }
+
+  getDailyGoalOverrides(today: string = formatDateKey()): Record<string, DailyGoalState> {
+    const out: Record<string, DailyGoalState> = {};
+    for (const [id, ov] of Object.entries(this.data.dailyGoalOverrides)) {
+      if (ov && ov.dateKey === today && (ov.extraGoal > 0 || ov.stopped)) {
+        out[id] = { ...ov };
+      }
+    }
+    return out;
+  }
+
+  pruneStaleDailyGoalOverrides(today: string = formatDateKey()): string[] {
+    const expiredIds: string[] = [];
+    let pruned = false;
+    for (const [id, ov] of Object.entries(this.data.dailyGoalOverrides)) {
+      if (!ov || ov.dateKey !== today) {
+        if (ov?.stopped) expiredIds.push(id);
+        delete this.data.dailyGoalOverrides[id];
+        pruned = true;
+      }
+    }
+    if (pruned) this.save();
+    return expiredIds;
+  }
+
+  getEffectiveDailyGoal(ev: ReminderEvent, today: string = formatDateKey()): number {
+    return computeEffectiveDailyGoal(ev, this.data.dailyGoalOverrides, today);
+  }
+
+  isEventStoppedToday(ev: ReminderEvent, today: string = formatDateKey()): boolean {
+    return computeEventStoppedToday(ev, this.data.dailyGoalOverrides, today);
+  }
+
+  stopEventToday(eventId: string, today: string = formatDateKey()): boolean {
+    const ev = this.getEventById(eventId);
+    if (!ev || ev.completion.dailyGoal <= 0) return false;
+    const prev = this.data.dailyGoalOverrides[eventId];
+    const extraGoal = prev && prev.dateKey === today ? prev.extraGoal : 0;
+    const next: DailyGoalState = { dateKey: today, extraGoal, stopped: true };
+    this.data.dailyGoalOverrides[eventId] = next;
+    if (!this.save()) {
+      if (prev) this.data.dailyGoalOverrides[eventId] = prev;
+      else delete this.data.dailyGoalOverrides[eventId];
+      return false;
+    }
+    return true;
+  }
+
+  increaseDailyGoalToday(
+    eventId: string,
+    delta: number,
+    today: string = formatDateKey()
+  ): { ok: boolean; effectiveGoal: number; extraGoal: number } {
+    const ev = this.getEventById(eventId);
+    if (!ev || ev.completion.dailyGoal <= 0) {
+      return { ok: false, effectiveGoal: 0, extraGoal: 0 };
+    }
+    const cleanDelta = Number.isFinite(delta) ? Math.max(1, Math.min(50, Math.round(delta))) : 0;
+    if (cleanDelta <= 0) {
+      const cur = this.getEffectiveDailyGoal(ev, today);
+      return { ok: false, effectiveGoal: cur, extraGoal: cur - ev.completion.dailyGoal };
+    }
+    const max = getDailyGoalMax(ev);
+    const prev = this.data.dailyGoalOverrides[eventId];
+    const prevExtra = prev && prev.dateKey === today ? prev.extraGoal : 0;
+    if (ev.completion.dailyGoal + prevExtra >= max) {
+      return { ok: false, effectiveGoal: max, extraGoal: max - ev.completion.dailyGoal };
+    }
+    const nextExtra = Math.min(max - ev.completion.dailyGoal, prevExtra + cleanDelta);
+    this.data.dailyGoalOverrides[eventId] = {
+      dateKey: today,
+      extraGoal: nextExtra,
+      stopped: false,
+    };
+    if (!this.save()) {
+      if (prev) this.data.dailyGoalOverrides[eventId] = prev;
+      else delete this.data.dailyGoalOverrides[eventId];
+      const cur = this.getEffectiveDailyGoal(ev, today);
+      return { ok: false, effectiveGoal: cur, extraGoal: cur - ev.completion.dailyGoal };
+    }
+    return { ok: true, effectiveGoal: ev.completion.dailyGoal + nextExtra, extraGoal: nextExtra };
+  }
+
+  getTodayEventCount(eventId: string, onlyCompleted = true, today: string = formatDateKey()): number {
     return this.data.eventLogs.filter(
       (l) =>
         l.eventId === eventId &&

@@ -320,20 +320,60 @@ function updatePreview(ev: ReminderEvent, seconds: number): void {
   presentToastWindow();
 }
 
+function pauseEventForToday(eventId: string): void {
+  if (eventId === BUILTIN_BREAK_ID) idle.clear();
+  cancelPreview(eventId);
+  warned.delete(eventId);
+  postponed.delete(eventId);
+  snoozes.delete(eventId);
+  snoozedUntilMap.delete(eventId);
+  intervalRemainingMap.delete(eventId);
+  removeEventFromQueue(eventId);
+}
+
 function recordCompletion(ev: ReminderEvent, duration?: number) {
   const log = store.addEventLog(ev.id, 'completed', duration);
   if (!log) return undefined;
-  const goal = ev.completion.dailyGoal;
-  const reached = goal > 0 && store.getTodayEventCount(ev.id) === goal;
-  const characterId = rounds.get(ev.id)?.characterId ?? resolveEventCharacter(ev, undefined, store.getCustomCharacters()).id;
+  const effectiveGoal = store.getEffectiveDailyGoal(ev);
+  const wasStopped = store.isEventStoppedToday(ev);
+  const reached =
+    effectiveGoal > 0 && store.getTodayEventCount(ev.id) >= effectiveGoal && !wasStopped;
+  if (reached) {
+    store.stopEventToday(ev.id);
+    pauseEventForToday(ev.id);
+  }
+  const characterId =
+    rounds.get(ev.id)?.characterId ??
+    resolveEventCharacter(ev, undefined, store.getCustomCharacters()).id;
   celebration = {
     characterId,
     kind: reached ? 'goal' : 'completed',
-    quote: reached ? '今日目标达成，给你撒花！' : pickLine(characterId, 'completed'),
+    quote: reached ? '今日目标达成，今日提醒已自动停止！' : pickLine(characterId, 'completed'),
   };
   celebrateUntil = Date.now() + 4500;
   celebrateEventId = ev.id;
-  return celebration;
+  return { ...celebration, reached };
+}
+
+function showGoalReachedToast(ev: ReminderEvent, characterId?: CharacterId): void {
+  const charId =
+    characterId ??
+    rounds.get(ev.id)?.characterId ??
+    resolveEventCharacter(ev, undefined, store.getCustomCharacters()).id;
+  const roundId = rounds.get(ev.id)?.roundId ?? ++sequence;
+  preview = null;
+  feedback = null;
+  activeToast = {
+    roundId,
+    eventId: ev.id,
+    characterId: charId,
+    displayId: ++sequence,
+    triggeredAt: Date.now(),
+    manual: true,
+    goalReached: true,
+    quote: '今日目标达成，今日提醒已自动停止！',
+  };
+  presentToastWindow();
 }
 
 function showFeedback(payload: ReminderRound, kind: Feedback['kind'], quote: string): void {
@@ -354,6 +394,7 @@ function showFeedback(payload: ReminderRound, kind: Feedback['kind'], quote: str
 function triggerToast(eventId: string, slotKey?: string, scheduledAt?: number, manual = false): void {
   const ev = store.getEventById(eventId);
   if (!ev || isEventQueuedOrActive(eventId) || pause.system || ((pause.userPaused || pause.dnd) && !manual)) return;
+  if (!manual && store.isEventStoppedToday(ev)) return;
   enqueueOrShowToast({ ...getRound(ev), triggeredAt: Date.now(), slotKey, scheduledAt, manual });
 }
 
@@ -410,6 +451,8 @@ function buildEventRuntimeMap(): Record<string, EventRuntimeStatus> {
   for (const ev of store.getEvents()) {
     const pending = pendingToastQueue.some((t) => t.eventId === ev.id);
     const snoozedUntil = snoozedUntilMap.get(ev.id) ?? null;
+    const effectiveDailyGoal = store.getEffectiveDailyGoal(ev);
+    const goalStoppedToday = store.isEventStoppedToday(ev);
 
     if (!ev.enabled) {
       result[ev.id] = {
@@ -419,6 +462,22 @@ function buildEventRuntimeMap(): Record<string, EventRuntimeStatus> {
         nextTimeLabel: undefined,
         snoozedUntil: null,
         pending: false,
+        goalStoppedToday: false,
+        effectiveDailyGoal,
+      };
+      continue;
+    }
+
+    if (goalStoppedToday) {
+      result[ev.id] = {
+        eventId: ev.id,
+        remainingSec: null,
+        nextTriggerAt: null,
+        nextTimeLabel: '今日已达标 · 已停止',
+        snoozedUntil: null,
+        pending: false,
+        goalStoppedToday: true,
+        effectiveDailyGoal,
       };
       continue;
     }
@@ -432,6 +491,8 @@ function buildEventRuntimeMap(): Record<string, EventRuntimeStatus> {
         nextTimeLabel: '推迟中',
         snoozedUntil,
         pending,
+        goalStoppedToday: false,
+        effectiveDailyGoal,
       };
       continue;
     }
@@ -448,6 +509,8 @@ function buildEventRuntimeMap(): Record<string, EventRuntimeStatus> {
         nextTimeLabel: undefined,
         snoozedUntil: null,
         pending,
+        goalStoppedToday: false,
+        effectiveDailyGoal,
       };
     } else {
       const triggeredSet = store.getTriggeredSlotsForEvent(ev.id);
@@ -466,6 +529,8 @@ function buildEventRuntimeMap(): Record<string, EventRuntimeStatus> {
           nextTimeLabel: next.label,
           snoozedUntil: null,
           pending,
+          goalStoppedToday: false,
+          effectiveDailyGoal,
         };
       } else {
         result[ev.id] = {
@@ -475,6 +540,8 @@ function buildEventRuntimeMap(): Record<string, EventRuntimeStatus> {
           nextTimeLabel: undefined,
           snoozedUntil: null,
           pending,
+          goalStoppedToday: false,
+          effectiveDailyGoal,
         };
       }
     }
@@ -511,6 +578,7 @@ function getRuntimeState(): RuntimeState {
     settings: data.settings,
     events: data.events,
     eventLogs: data.eventLogs,
+    dailyGoalOverrides: store.getDailyGoalOverrides(),
     customCharacters: data.customCharacters,
     displays: listDisplays(),
   };
@@ -549,8 +617,10 @@ function updateTrayMenu(): void {
   let tooltipSummary = `已启用 ${enabledEvents.length} 个提醒`;
   if (focused) {
     const todayCnt = store.getTodayEventCount(focused.id);
-    if (focused.completion.dailyGoal > 0) {
-      tooltipSummary = `${focused.name} ${todayCnt}/${focused.completion.dailyGoal} ${focused.completion.unit}`;
+    const effectiveGoal = store.getEffectiveDailyGoal(focused);
+    const stoppedSuffix = store.isEventStoppedToday(focused) ? ' · 今日已停' : '';
+    if (effectiveGoal > 0) {
+      tooltipSummary = `${focused.name} ${todayCnt}/${effectiveGoal} ${focused.completion.unit}${stoppedSuffix}`;
     } else {
       tooltipSummary = `${focused.name} 今日 ${todayCnt} ${focused.completion.unit}`;
     }
@@ -559,9 +629,11 @@ function updateTrayMenu(): void {
 
   const eventItems: MenuItemConstructorOptions[] = enabledEvents.slice(0, 5).map((ev) => {
     const todayCnt = store.getTodayEventCount(ev.id);
+    const effectiveGoal = store.getEffectiveDailyGoal(ev);
+    const stoppedTag = store.isEventStoppedToday(ev) ? ' · 今日已停' : '';
     const goalPart =
-      ev.completion.dailyGoal > 0
-        ? ` (${todayCnt}/${ev.completion.dailyGoal}${ev.completion.unit})`
+      effectiveGoal > 0
+        ? ` (${todayCnt}/${effectiveGoal}${ev.completion.unit}${stoppedTag})`
         : todayCnt > 0
         ? ` (今日${todayCnt}${ev.completion.unit})`
         : '';
@@ -569,7 +641,7 @@ function updateTrayMenu(): void {
     if (ev.completion.mode === 'check_in') {
       return {
         label: `${ev.name}${goalPart} · ${ev.completion.actionLabel}`,
-        click: () => handleCheckInEvent(ev.id),
+        click: () => handleCheckInEvent(ev.id, true),
       };
     }
     return {
@@ -1095,17 +1167,28 @@ function resetEventAfterResolution(ev: ReminderEvent, snoozeMinutes?: number): v
   forgetRound(ev.id);
   snoozedUntilMap.delete(ev.id);
   if (ev.schedule.type === 'interval') {
-    intervalRemainingMap.set(ev.id, ev.schedule.intervalMin * 60);
+    if (store.isEventStoppedToday(ev)) {
+      intervalRemainingMap.delete(ev.id);
+    } else {
+      intervalRemainingMap.set(ev.id, ev.schedule.intervalMin * 60);
+    }
   }
 }
 
-function endEventOverlay(status: 'completed' | 'skipped', snoozeMinutes?: number): boolean {
+function endEventOverlay(
+  status: 'completed' | 'skipped',
+  snoozeMinutes?: number,
+  allowGoalToast = true
+): boolean {
   const eventId = overlayState.eventId;
   const ev = eventId ? store.getEventById(eventId) : undefined;
   const elapsedSec =
     overlayState.totalSec > 0
       ? Math.max(1, overlayState.totalSec - overlayState.remainingSec)
       : undefined;
+
+  let goalReachedEv: ReminderEvent | undefined;
+  let goalReachedCharId: CharacterId | undefined;
 
   if (ev) {
     if (snoozeMinutes && snoozeMinutes > 0) {
@@ -1116,6 +1199,10 @@ function endEventOverlay(status: 'completed' | 'skipped', snoozeMinutes?: number
         : ev.completion.mode !== 'timed' || store.addEventLog(ev.id, 'skipped', elapsedSec ?? 0);
       // A failed write must never keep a timed overlay locked after its deadline.
       if (!saved && status === 'completed' && !overlayState.totalSec) return false;
+      if (saved && typeof saved === 'object' && 'reached' in saved && saved.reached) {
+        goalReachedEv = ev;
+        goalReachedCharId = saved.characterId;
+      }
       resetEventAfterResolution(ev);
     }
   }
@@ -1131,11 +1218,24 @@ function endEventOverlay(status: 'completed' | 'skipped', snoozeMinutes?: number
 
   hideAllOverlayWindows();
 
+  if (
+    goalReachedEv &&
+    allowGoalToast &&
+    !pause.paused &&
+    !activeToast &&
+    !preview &&
+    !pendingToastQueue.length
+  ) {
+    showGoalReachedToast(goalReachedEv, goalReachedCharId);
+    return true;
+  }
+
   flushToastQueue();
   return true;
 }
 
 function dispatchEventTrigger(ev: ReminderEvent, slotKey?: string, scheduledAt?: number): void {
+  if (store.isEventStoppedToday(ev)) return;
   if (slotKey) {
     store.markSlotTriggered(ev.id, slotKey);
   }
@@ -1149,17 +1249,31 @@ function dispatchEventTrigger(ev: ReminderEvent, slotKey?: string, scheduledAt?:
   triggerToast(ev.id, slotKey, scheduledAt);
 }
 
-function handleCheckInEvent(eventId: string): RuntimeState {
+function handleCheckInEvent(eventId: string, allowGoalToast = false): RuntimeState {
   const ev = store.getEventById(eventId);
   if (!ev || (overlayState.strictMode && overlayState.eventId === eventId)) return getRuntimeState();
   if (overlayState.eventId === eventId) {
-    endEventOverlay('completed');
+    endEventOverlay('completed', undefined, allowGoalToast);
   } else {
-    if (!recordCompletion(ev)) return getRuntimeState();
+    const result = recordCompletion(ev);
+    if (!result) return getRuntimeState();
     resetEventAfterResolution(ev);
     removeEventFromQueue(ev.id);
-    if (activeToast?.eventId === ev.id) closeToastWindow();
-    else broadcastState();
+    if (
+      result.reached &&
+      allowGoalToast &&
+      !pause.paused &&
+      !overlayState.active &&
+      (!activeToast || activeToast.eventId === ev.id) &&
+      !preview &&
+      !pendingToastQueue.length
+    ) {
+      showGoalReachedToast(ev, result.characterId);
+    } else if (activeToast?.eventId === ev.id) {
+      closeToastWindow();
+    } else {
+      broadcastState();
+    }
   }
   return getRuntimeState();
 }
@@ -1197,6 +1311,22 @@ function actOnReminder(sender: Electron.WebContents, id: number, action: Reminde
   if (!toast?.shown || toast.displayId !== id) return false;
   const ev = store.getEventById(toast.eventId);
   if (!ev) return false;
+  if (toast.goalReached) {
+    if (action === 'dismiss') {
+      forgetRound(ev.id);
+      closeToastWindow();
+      return true;
+    }
+    if (action === 'add_goal_1' || action === 'add_goal_2') {
+      const delta = action === 'add_goal_1' ? 1 : 2;
+      const res = store.increaseDailyGoalToday(ev.id, delta);
+      if (!res.ok) return false;
+      if (ev.enabled) initEventTimer(ev);
+      showFeedback(toast, 'completed', `今日目标已增至 ${res.effectiveGoal} ${ev.completion.unit}`);
+      return true;
+    }
+    return false;
+  }
   const timed = ev.completion.mode === 'timed';
   if (action === 'start' && timed) {
     startEventOverlay(ev.id);
@@ -1204,7 +1334,11 @@ function actOnReminder(sender: Electron.WebContents, id: number, action: Reminde
     const result = recordCompletion(ev, ev.completion.mode === 'timed' ? ev.completion.durationMin * 60 : undefined);
     if (!result) return false;
     resetEventAfterResolution(ev);
-    showFeedback(toast, result.kind, result.quote);
+    if (result.reached) {
+      showGoalReachedToast(ev, toast.characterId);
+    } else {
+      showFeedback(toast, result.kind, result.quote);
+    }
   } else if (action === 'snooze' && canSnooze(ev.id)) {
     const minutes = ev.presentation.snoozeMinutes;
     resetEventAfterResolution(ev, minutes);
@@ -1233,7 +1367,17 @@ function startTimerLoop(): void {
       if (outsideNow && preview) cancelPreview(preview.eventId, true);
       broadcastState();
     }
-    if (trayDay !== formatDateKey(now)) broadcastState();
+    const todayKey = formatDateKey(now);
+    if (trayDay !== todayKey) {
+      const expiredIds = store.pruneStaleDailyGoalOverrides(todayKey);
+      for (const id of expiredIds) {
+        const ev = store.getEventById(id);
+        if (ev?.enabled && ev.schedule.type === 'interval') {
+          initEventTimer(ev);
+        }
+      }
+      broadcastState();
+    }
     if (pause.system) return;
     const resetBreak = updateIdle(nowMs);
     if (overlayState.active) {
@@ -1261,6 +1405,7 @@ function checkDue(now: Date, tick: boolean, resetBreak = false): void {
   const alerts: { ev: ReminderEvent; seconds: number }[] = [];
   for (const ev of store.getEvents()) {
     if (!ev.enabled) continue;
+    if (store.isEventStoppedToday(ev)) continue;
     if (isEventQueuedOrActive(ev.id)) continue;
     if (ev.id === BUILTIN_BREAK_ID && (idle.frozen || resetBreak)) {
       changed = true;
@@ -1764,7 +1909,10 @@ function registerIpcHandlers(): void {
       }
     }
     const scheduleChanged = JSON.stringify(prev?.schedule) !== JSON.stringify(updated.schedule);
-    if (scheduleChanged || !prev?.enabled) {
+    const goalChanged =
+      prev?.completion.dailyGoal !== updated.completion.dailyGoal ||
+      prev?.completion.mode !== updated.completion.mode;
+    if (scheduleChanged || goalChanged || !prev?.enabled) {
       removeEventFromQueue(id);
       initEventTimer(updated);
     }
@@ -1814,11 +1962,50 @@ function registerIpcHandlers(): void {
 
   // Event Runtime Actions
   ipcMain.handle('event:check-in', (e, eventId: string) =>
-    e.sender === mainWindow?.webContents ? handleCheckInEvent(eventId) : getRuntimeState());
+    e.sender === mainWindow?.webContents ? handleCheckInEvent(eventId, false) : getRuntimeState());
 
   ipcMain.handle('event:undo-last', (_e, eventId: string) => {
+    const wasStopped = (() => {
+      const ev = store.getEventById(eventId);
+      return ev ? store.isEventStoppedToday(ev) : false;
+    })();
     store.undoLastEventLogToday(eventId);
+    const ev = store.getEventById(eventId);
+    if (ev && wasStopped && !store.isEventStoppedToday(ev) && ev.enabled) {
+      if (activeToast?.eventId === ev.id && activeToast.goalReached) {
+        closeToastWindow(true);
+      }
+      initEventTimer(ev);
+    }
     broadcastState();
+    return getRuntimeState();
+  });
+
+  ipcMain.handle('event:increase-goal-today', (_e, eventId: string, delta: number) => {
+    const res = store.increaseDailyGoalToday(eventId, delta);
+    if (res.ok) {
+      const ev = store.getEventById(eventId);
+      if (ev?.enabled) {
+        initEventTimer(ev);
+      }
+      if (activeToast?.eventId === eventId && activeToast.goalReached) {
+        closeToastWindow(true);
+      }
+      broadcastState();
+    }
+    return getRuntimeState();
+  });
+
+  ipcMain.handle('event:stop-today', (_e, eventId: string) => {
+    const ok = store.stopEventToday(eventId);
+    if (ok) {
+      pauseEventForToday(eventId);
+      if (activeToast?.eventId === eventId) {
+        closeToastWindow(true);
+      } else {
+        broadcastState();
+      }
+    }
     return getRuntimeState();
   });
 
@@ -1851,13 +2038,29 @@ function registerIpcHandlers(): void {
 
   // Logs & Data
   ipcMain.handle('log:delete', (_e, logId: string) => {
-    store.deleteEventLog(logId);
+    const eventId = store.deleteEventLog(logId);
+    if (eventId) {
+      const ev = store.getEventById(eventId);
+      if (ev?.enabled && !store.isEventStoppedToday(ev)) {
+        if (activeToast?.eventId === ev.id && activeToast.goalReached) {
+          closeToastWindow(true);
+        }
+        if (ev.schedule.type === 'interval' && !intervalRemainingMap.has(eventId)) {
+          initEventTimer(ev);
+        }
+      }
+    }
     broadcastState();
     return getRuntimeState();
   });
 
   ipcMain.handle('logs:clear', () => {
     store.clearAllLogs();
+    for (const ev of store.getEvents()) {
+      if (ev.enabled && ev.schedule.type === 'interval' && !intervalRemainingMap.has(ev.id)) {
+        initEventTimer(ev);
+      }
+    }
     broadcastState();
     return getRuntimeState();
   });

@@ -11,6 +11,7 @@ import {
 } from 'recharts';
 import { Award, CheckCircle2, Flame, LayoutGrid, Target, Trash2, TrendingUp, XCircle } from 'lucide-react';
 import { computeAchievements } from '../utils/achievements';
+import { getEffectiveDailyGoal, getExtraDailyGoalToday } from '../../shared/events';
 import { ReminderEvent, RuntimeState } from '../../shared/types';
 import {
   ActiveHeroContext,
@@ -354,7 +355,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ state, hero }) => 
               <div className="space-y-2.5 overflow-y-auto max-h-56 pr-1">
                 {events.map((ev) => {
                   const cnt = getTodayCompletedCount(state.eventLogs, ev.id);
-                  const goal = ev.completion.dailyGoal;
+                  const goal = getEffectiveDailyGoal(ev, state.dailyGoalOverrides);
+                  const extra = getExtraDailyGoalToday(ev, state.dailyGoalOverrides);
                   const pct = goal > 0 ? Math.min(100, Math.round((cnt / goal) * 100)) : cnt > 0 ? 100 : 0;
                   return (
                     <button
@@ -369,7 +371,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ state, hero }) => 
                         </span>
                         <span className="shrink-0">
                           {goal > 0
-                            ? `${cnt} / ${goal} ${ev.completion.unit} (${pct}%)`
+                            ? `${cnt} / ${goal} ${ev.completion.unit}${extra > 0 ? ` (+${extra})` : ''} (${pct}%)`
                             : `${cnt} ${ev.completion.unit}`}
                         </span>
                       </div>
@@ -445,18 +447,26 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ state, hero }) => 
                   <Target className="w-4 h-4 text-pink-200" />
                   <span>今日打卡状态</span>
                 </div>
-                <div className="mt-2 font-display text-4xl leading-none">
-                  {selectedEvent.completion.dailyGoal > 0
-                    ? `${singleStats.todayCount}/${selectedEvent.completion.dailyGoal}`
-                    : `${singleStats.todayCount} ${selectedEvent.completion.unit}`}
-                </div>
-                <div className="mt-1.5 text-[11px] text-white/75">
-                  {selectedEvent.completion.dailyGoal > 0
-                    ? singleStats.todayCount >= selectedEvent.completion.dailyGoal
-                      ? '今日已达成目标 🎉'
-                      : `还差 ${selectedEvent.completion.dailyGoal - singleStats.todayCount} ${selectedEvent.completion.unit}`
-                    : '保持好习惯！'}
-                </div>
+                {(() => {
+                  const todayGoal = getEffectiveDailyGoal(selectedEvent, state.dailyGoalOverrides);
+                  const todayExtra = getExtraDailyGoalToday(selectedEvent, state.dailyGoalOverrides);
+                  return (
+                    <>
+                      <div className="mt-2 font-display text-4xl leading-none">
+                        {todayGoal > 0
+                          ? `${singleStats.todayCount}/${todayGoal}`
+                          : `${singleStats.todayCount} ${selectedEvent.completion.unit}`}
+                      </div>
+                      <div className="mt-1.5 text-[11px] text-white/75">
+                        {todayGoal > 0
+                          ? singleStats.todayCount >= todayGoal
+                            ? '今日已达成目标 🎉'
+                            : `还差 ${todayGoal - singleStats.todayCount} ${selectedEvent.completion.unit}${todayExtra > 0 ? `（含临时+${todayExtra}）` : ''}`
+                          : '保持好习惯！'}
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
             </div>
 
