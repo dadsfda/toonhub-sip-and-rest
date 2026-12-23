@@ -2,13 +2,18 @@
 
 本项目是 Windows 桌面定时提醒应用 TOONHUB Sip & Rest，使用 Electron 33、React 18、TypeScript、Vite 6 和 Tailwind CSS 构建。
 
+新增功能、修改业务逻辑、重构或审查代码时，先阅读[项目编码规范](docs/architecture/CODING_STANDARDS.md)，按模块职责、依赖方向和状态归属检查改动。开展需求收敛、计划审批、验证、交接或发布流程时，参考[开发工作流](docs/workflow/DEVELOPMENT_WORKFLOW.md)。
+
 ## 项目结构
 
-- `electron/main.ts` 是 Electron 主进程入口，负责窗口管理、1 秒调度循环、FIFO 弹窗队列、全屏遮罩、系统托盘菜单、自动更新和 IPC 处理。
+- `electron/main.ts` 是 Electron 主进程入口，负责启动环境隔离、单实例锁、模块装配、系统事件接线与退出清理。
+- `electron/reminders/` 承载提醒运行时（`runtime.ts`：1 秒调度、轮次、暂停/离席、FIFO 队列）、弹窗与多屏遮罩窗口（`windows.ts`）以及提醒/事件/日志 IPC（`ipc.ts`）。
+- `electron/desktopPet.ts`、`electron/shell.ts`、`electron/characters.ts`、`electron/updater.ts` 分别负责轻桌宠、主窗口与系统托盘、自定义角色资源与协议、自动更新；`electron/runtimeState.ts` 与 `electron/appIpc.ts` 负责状态快照广播与应用级 IPC。
 - `electron/preload.ts` 通过 `contextBridge` 向渲染进程暴露 `window.sipApi`。
 - `electron/store.ts` 管理 `userData/sip-and-rest-data.json` 的读写、校验、备份和迁移。当前格式版本以 `CURRENT_SCHEMA_VERSION` 为准。
 - `shared/types.ts`、`shared/characters.ts` 和 `shared/events.ts` 定义主进程与渲染进程共用的类型、4 位 3D 角色资料、内置事件、预设模板和调度计算函数。
-- `src/` 是渲染进程代码，通过 URL hash 区分 `#main`、`#toast` 和 `#overlay` 三个窗口视图。
+- `shared/pet.ts` 定义轻桌宠的位置计算、角色选择和展示规则。
+- `src/` 是渲染进程代码，通过 URL hash 区分 `#main`、`#toast`、`#overlay`、`#overlay-mirror` 和 `#pet` 视图。
 - `public/figurines/` 存放 4 张 3D 角色 WebP 图片。
 
 ## 文档目录规范
@@ -20,6 +25,7 @@
 - `docs/plans/` 存放开发计划和版本规划。
 - `docs/design/` 存放 UI/UX 设计方案和交互说明。
 - `docs/architecture/` 存放技术架构和设计决策记录。
+- `docs/workflow/` 存放开发工作流与操作流程文档。
 - `docs/changelog/` 存放开发记录和版本日志。
 
 有实际文档时再创建对应子目录。新增或移动文档后，检查并更新相关相对链接。
@@ -48,7 +54,7 @@
 ## 开发约束
 
 - 修改 `electron/` 或 `shared/` 后必须运行 `npm run build` 检查类型与打包。主进程代码不支持热更新。如需手动启动同一用户目录下的应用验证，必须先从系统托盘完全退出旧实例再重启。应用启用了 `app.requestSingleInstanceLock()`，旧实例仍在运行时启动新进程只会唤起旧窗口。
-- 新增或修改 `ReminderEvent` 字段时，必须同步更新 `shared/types.ts`、`shared/events.ts` 中的 `sanitizeDraft`、`electron/store.ts`、`electron/preload.ts` 和 `electron/main.ts` 的 IPC 处理器。
+- 新增或修改 `ReminderEvent` 字段时，必须同步更新 `shared/types.ts`、`shared/events.ts` 中的 `sanitizeDraft`、`electron/store.ts`、`electron/preload.ts` 以及 `electron/reminders/` 中的运行时与 IPC 处理器。
 - 内置事件 `builtin-water` 和 `builtin-break` 允许编辑、关闭和恢复默认，禁止删除。
 - 提醒弹窗与全屏遮罩的 3D 角色只在单个事件的 `visual.characterId` 中配置，可选指定角色或 `auto`。值为 `auto` 时，主进程每次触发提醒随机抽取与上次不同的角色。不要恢复全局角色锁定开关。
 - 严格模式全屏遮罩仅在 `presentation.style` 为 `overlay` 且 `completion.mode` 为 `timed` 时生效，必须保留紧急退出快捷键 `Ctrl+Shift+Alt+E`。

@@ -66,6 +66,8 @@
 
 ## 本地开发与打包
 
+开发、验证、重构与发布时，请参阅[开发工作流](docs/workflow/DEVELOPMENT_WORKFLOW.md)、[项目编码规范](docs/architecture/CODING_STANDARDS.md)和[项目协作说明](AGENTS.md)。
+
 `npm run dev` 和 `npm start` 共用 `%APPDATA%\toonhub-sip-and-rest-dev`。打包后的应用沿用原有 `userData` 目录。两个环境的提醒、打卡记录、角色图片和备份互相独立。新开发目录首次使用时加载默认设置，第一次保存时生成 `sip-and-rest-data.json`。
 
 ```bash
