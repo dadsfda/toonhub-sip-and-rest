@@ -22,6 +22,7 @@ function session(options = {}) {
     petMessages: 0,
     petShows: 0,
     petDestroys: 0,
+    petPositionUpdates: 0,
     contextMenuPopups: 0,
     lastPopupMenu: null,
     overlayShows: 0,
@@ -88,10 +89,18 @@ function session(options = {}) {
       }
     }
     once(_, cb) {
-      if ((options.deferToast && this.isToast) || (options.deferOverlay && this.isOverlay)) ready = cb;
-      else cb();
+      if (
+        (options.deferToast && this.isToast) ||
+        (options.deferOverlay && this.isOverlay) ||
+        (options.deferPet && this.isPet)
+      ) {
+        ready = cb;
+      } else {
+        cb();
+      }
     }
     setPosition(x, y) {
+      if (this.isPet) view.petPositionUpdates++;
       this.bounds = { ...this.bounds, x, y };
       if (this.isToast) view.bounds = { x, y, width: 430, height: 264 };
     }
@@ -287,6 +296,13 @@ function session(options = {}) {
     pet: () => petWin,
     petCall: (key, ...args) => handlers[key]({ sender: windows.pet }, ...args),
     petSend: (key, ...args) => listeners[key]({ sender: windows.pet }, ...args),
+    callAs: (sender, key, ...args) => handlers[key]({ sender }, ...args),
+    sendAs: (sender, key, ...args) => listeners[key]({ sender }, ...args),
+    takeReady: () => {
+      const cb = ready;
+      ready = null;
+      return cb;
+    },
     mirrorAct: (payload, action) => handlers['reminder:action']({ sender: windows['overlay-mirror'] }, payload.displayId, action),
   };
 }
@@ -1448,6 +1464,35 @@ test('轻桌宠拖拽吸附、跨重启记位置、切换尺寸重定位、拔�
   assert.equal(restarted.pet().getBounds().y, 1040 - 292 - 16);
 });
 
+test('轻桌宠拖拽暂停时忽略重复移动通知，光标再次移动时继续跟随', () => {
+  const s = session();
+  s.call('settings:update', { pet: { enabled: true } });
+  const petWin = s.pet();
+
+  s.view.cursorPoint = { x: 1700, y: 800 };
+  s.petSend('pet:drag-start');
+  s.view.cursorPoint = { x: 600, y: 500 };
+  s.petSend('pet:drag-move');
+  assert.deepEqual(petWin.getPosition(), [564, 474]);
+  assert.equal(s.view.petPositionUpdates, 1);
+
+  s.petSend('pet:drag-move');
+  s.petSend('pet:drag-move');
+  assert.equal(s.view.petPositionUpdates, 1);
+  assert.deepEqual(petWin.getPosition(), [564, 474]);
+
+  s.view.cursorPoint = { x: 600, y: 480 };
+  s.petSend('pet:drag-move');
+  assert.deepEqual(petWin.getPosition(), [564, 454]);
+  s.petCall('pet:drag-end');
+  assert.equal(s.view.petPositionUpdates, 2);
+  assert.deepEqual(s.disk().settings.pet.position, { x: 564, y: 454, displayId: 1 });
+
+  s.view.cursorPoint = { x: 600, y: 550 };
+  s.petSend('pet:drag-move');
+  assert.equal(s.view.petPositionUpdates, 2);
+});
+
 test('轻桌宠快捷打卡触发达标提示、快捷休息启动遮罩、右键原生菜单可操作', () => {
   const s = session();
   const ev = s.state().events.find(e => e.id === water);
@@ -1518,4 +1563,158 @@ test('删除自定义角色时，引用该角色的轻桌宠自动回退为 foll
   const deleted = s.call('character:delete', customId, true);
   assert.equal(deleted.ok, true);
   assert.equal(s.state().settings.pet.characterId, 'follow-focus');
+});
+
+test('轻桌宠拖到副屏后拔屏立即回退主屏，缺失副屏重启也回退主屏', () => {
+  const s = session();
+  const secondary = {
+    id: 2,
+    bounds: { x: 1920, y: 0, width: 1280, height: 720 },
+    workArea: { x: 1920, y: 0, width: 1280, height: 720 },
+  };
+  s.view.displays = [s.view.primary, secondary];
+  s.call('settings:update', { pet: { enabled: true } });
+  const petWin = s.pet();
+
+  // Drag pet onto secondary display (from default 1664, 774 with cursor at 1700, 800 -> offset 36, 26)
+  s.view.cursorPoint = { x: 1700, y: 800 };
+  s.petSend('pet:drag-start');
+  s.view.cursorPoint = { x: 2236, y: 226 };
+  s.petSend('pet:drag-move');
+  s.view.cursor = secondary;
+  s.petCall('pet:drag-end');
+  assert.deepEqual(s.disk().settings.pet.position, { x: 2200, y: 200, displayId: 2 });
+  assert.deepEqual(petWin.getBounds(), { x: 2200, y: 200, width: 236, height: 250 });
+
+  // Unplug secondary display -> pet immediately falls back to primary bottom-right
+  s.view.displays = [s.view.primary];
+  s.view.cursor = s.view.primary;
+  s.screen.emit('display-removed');
+  assert.deepEqual(petWin.getBounds(), {
+    x: 1920 - 236 - 20,
+    y: 1040 - 250 - 16,
+    width: 236,
+    height: 250,
+  });
+
+  // Restart with only primary display while saved position still references displayId 2 -> falls back to primary
+  const restarted = session({ files: s.files });
+  assert.deepEqual(restarted.pet().getBounds(), {
+    x: 1920 - 236 - 20,
+    y: 1040 - 250 - 16,
+    width: 236,
+    height: 250,
+  });
+});
+
+test('轻桌宠右键菜单与设置页切换尺寸结果完全一致', () => {
+  const fromSettings = session();
+  const fromMenu = session();
+
+  for (const s of [fromSettings, fromMenu]) {
+    s.call('settings:update', { pet: { enabled: true } });
+    s.view.cursorPoint = { x: 1700, y: 800 };
+    s.petSend('pet:drag-start');
+    s.view.cursorPoint = { x: 636, y: 526 };
+    s.petSend('pet:drag-move');
+    s.petCall('pet:drag-end');
+  }
+
+  // md -> lg via settings vs context menu
+  fromSettings.call('settings:update', { pet: { ...fromSettings.state().settings.pet, size: 'lg' } });
+  fromMenu.petCall('pet:context-menu');
+  const lgMenu = fromMenu.view.lastPopupMenu
+    .find(i => i.label === '桌宠尺寸')
+    .submenu.find(i => i.label === '大');
+  assert.ok(lgMenu);
+  lgMenu.click();
+
+  assert.deepEqual(fromSettings.pet().getBounds(), fromMenu.pet().getBounds());
+  assert.deepEqual(fromSettings.disk().settings.pet.position, fromMenu.disk().settings.pet.position);
+  assert.equal(fromSettings.state().settings.pet.size, 'lg');
+  assert.equal(fromMenu.state().settings.pet.size, 'lg');
+
+  // lg -> sm via settings vs context menu
+  fromSettings.call('settings:update', { pet: { ...fromSettings.state().settings.pet, size: 'sm' } });
+  fromMenu.petCall('pet:context-menu');
+  const smMenu = fromMenu.view.lastPopupMenu
+    .find(i => i.label === '桌宠尺寸')
+    .submenu.find(i => i.label === '小');
+  assert.ok(smMenu);
+  smMenu.click();
+
+  assert.deepEqual(fromSettings.pet().getBounds(), fromMenu.pet().getBounds());
+  assert.deepEqual(fromSettings.disk().settings.pet.position, fromMenu.disk().settings.pet.position);
+  assert.equal(fromSettings.state().settings.pet.size, 'sm');
+  assert.equal(fromMenu.state().settings.pet.size, 'sm');
+});
+
+test('轻桌宠窗口重建后旧窗口操作与延迟就绪回调全部失效，遮罩隐藏会清理拖拽锚点', () => {
+  const s = session({ deferPet: true });
+  s.call('settings:update', { pet: { enabled: true } });
+  const oldWin = s.pet();
+  const oldSender = oldWin.webContents;
+  const oldReady = s.takeReady();
+  assert.equal(oldWin.isVisible(), false);
+
+  // Destroy old window before ready-to-show, then rebuild a new window
+  s.call('settings:update', { pet: { enabled: false } });
+  s.call('settings:update', { pet: { enabled: true } });
+  const newWin = s.pet();
+  const newReady = s.takeReady();
+  assert.notEqual(newWin, oldWin);
+
+  // Firing stale ready-to-show from old window must not reveal new window
+  oldReady();
+  assert.equal(newWin.isVisible(), false);
+  newReady();
+  assert.equal(newWin.isVisible(), true);
+
+  // Stale IPC from destroyed old window must be ignored
+  const boundsBefore = newWin.getBounds();
+  const posUpdatesBefore = s.view.petPositionUpdates;
+  const popupsBefore = s.view.contextMenuPopups;
+  const logsBefore = s.state().eventLogs.length;
+
+  s.sendAs(oldSender, 'pet:set-ignore-mouse', false);
+  assert.deepEqual(newWin.ignoreMouse, { ignore: true, forward: true });
+
+  s.view.cursorPoint = { x: 1700, y: 800 };
+  s.sendAs(oldSender, 'pet:drag-start');
+  s.view.cursorPoint = { x: 300, y: 300 };
+  s.sendAs(oldSender, 'pet:drag-move');
+  s.callAs(oldSender, 'pet:drag-end');
+  assert.equal(s.view.petPositionUpdates, posUpdatesBefore);
+  assert.deepEqual(newWin.getBounds(), boundsBefore);
+  assert.equal(s.disk().settings.pet.position, null);
+
+  s.callAs(oldSender, 'pet:context-menu');
+  assert.equal(s.view.contextMenuPopups, popupsBefore);
+  s.callAs(oldSender, 'event:check-in', water);
+  assert.equal(s.state().eventLogs.length, logsBefore);
+  s.callAs(oldSender, 'event:start-timed', rest);
+  assert.equal(s.state().overlay.active, false);
+
+  // Starting an overlay mid-drag hides pet and clears drag anchor
+  s.view.cursorPoint = { x: 1700, y: 800 };
+  s.petSend('pet:drag-start');
+  s.view.cursorPoint = { x: 900, y: 600 };
+  s.petSend('pet:drag-move');
+  const updatesMidDrag = s.view.petPositionUpdates;
+  s.configure(false);
+  s.call('event:start-timed', rest);
+  assert.equal(newWin.isVisible(), false);
+  s.act(s.state().overlay, 'dismiss');
+  assert.equal(newWin.isVisible(), true);
+
+  s.view.cursorPoint = { x: 800, y: 500 };
+  s.petSend('pet:drag-move');
+  assert.equal(s.view.petPositionUpdates, updatesMidDrag);
+});
+
+test('开发模式下检查更新返回明确提示状态而不抛错', async () => {
+  const s = session();
+  const next = await s.call('update:check');
+  assert.equal(next.update.status, 'error');
+  assert.ok(next.update.errorMessage.includes('本地开发运行模式'));
 });
