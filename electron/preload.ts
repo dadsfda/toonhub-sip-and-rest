@@ -62,6 +62,15 @@ const api: ElectronAPI = {
   checkForUpdates: () => ipcRenderer.invoke('update:check'),
   downloadUpdate: () => ipcRenderer.invoke('update:download'),
   installUpdateNow: () => ipcRenderer.invoke('update:install'),
+
+  // Desktop Pet (#pet)
+  setPetIgnoreMouse: (ignore: boolean) => ipcRenderer.send('pet:set-ignore-mouse', ignore),
+  startPetDrag: () => ipcRenderer.send('pet:drag-start'),
+  movePetDrag: () => ipcRenderer.send('pet:drag-move'),
+  endPetDrag: () => ipcRenderer.invoke('pet:drag-end'),
+  openPetContextMenu: () => ipcRenderer.invoke('pet:context-menu'),
+  openMainWindow: () => ipcRenderer.invoke('pet:open-main'),
+  resetPetPosition: () => ipcRenderer.invoke('pet:reset-position'),
 };
 
 contextBridge.exposeInMainWorld('sipApi', api);

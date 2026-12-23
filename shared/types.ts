@@ -216,6 +216,24 @@ export interface DisplayInfo {
   scaleFactor: number;
 }
 
+export type PetSize = 'sm' | 'md' | 'lg';
+
+export type PetCharacterChoice = CharacterId | 'follow-focus';
+
+export interface PetPosition {
+  x: number;
+  y: number;
+  displayId: number;
+}
+
+export interface PetSettings {
+  enabled: boolean;
+  characterId: PetCharacterChoice;
+  size: PetSize;
+  alwaysOnTop: boolean;
+  position: PetPosition | null;
+}
+
 export interface AppSettings {
   idleBreakEnabled: boolean;
   idleBreakMinutes: number;
@@ -228,6 +246,7 @@ export interface AppSettings {
   launchAtStartup: boolean;
   minimizeToTray: boolean;
   focusedEventId: string;
+  pet: PetSettings;
 }
 
 export type UpdateStatus =
@@ -282,6 +301,14 @@ export const DEFAULT_WORK_HOURS: WorkHoursRule[] = [
   { weekdays: [1, 2, 3, 4, 5], start: '13:30', end: '18:00' },
 ];
 
+export const DEFAULT_PET_SETTINGS: PetSettings = {
+  enabled: false,
+  characterId: 'follow-focus',
+  size: 'md',
+  alwaysOnTop: true,
+  position: null,
+};
+
 export const DEFAULT_SETTINGS: AppSettings = {
   idleBreakEnabled: false,
   idleBreakMinutes: 5,
@@ -294,6 +321,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   launchAtStartup: false,
   minimizeToTray: true,
   focusedEventId: BUILTIN_WATER_ID,
+  pet: { ...DEFAULT_PET_SETTINGS },
 };
 
 export interface CustomCharacterImportInput {
@@ -363,6 +391,15 @@ export interface ElectronAPI {
   checkForUpdates: () => Promise<RuntimeState>;
   downloadUpdate: () => Promise<RuntimeState>;
   installUpdateNow: () => Promise<void>;
+
+  // Desktop Pet (#pet)
+  setPetIgnoreMouse: (ignore: boolean) => void;
+  startPetDrag: () => void;
+  movePetDrag: () => void;
+  endPetDrag: () => Promise<RuntimeState>;
+  openPetContextMenu: () => Promise<void>;
+  openMainWindow: () => Promise<void>;
+  resetPetPosition: () => Promise<RuntimeState>;
 }
 
 declare global {

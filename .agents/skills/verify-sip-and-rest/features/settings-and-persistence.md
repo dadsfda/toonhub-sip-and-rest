@@ -1,6 +1,6 @@
 # Settings, Persistence & Migrations
 
-Settings (`设置`) manages smart-reminder rules (`智能提醒`), work/lunch hours (`工作与午休时段`), local custom character imports (`自定义角色工坊（本机导入）`), desktop integration toggles (`开机自动启动`, `关闭窗口最小化到系统托盘`), JSON backup export, two-step history clearing, unpackaged/packaged auto-update checks, shortcut navigation to `提醒事件`, and underlies `LocalStore` persistence (`schemaVersion: 4`) including automatic migration and backup from legacy v1, v2, and v3 data files.
+Settings (`设置`) manages smart-reminder rules (`智能提醒`), work/lunch hours (`工作与午休时段`), local custom character imports (`自定义角色工坊（本机导入）`), desktop integration toggles (`开机自动启动`, `关闭窗口最小化到系统托盘`), JSON backup export, two-step history clearing, unpackaged/packaged auto-update checks, shortcut navigation to `提醒事件`, and underlies `LocalStore` persistence (`schemaVersion: 3`) including automatic migration and backup from legacy v1 and v2 data files.
 
 ## Sub-features
 
@@ -11,7 +11,7 @@ Settings (`设置`) manages smart-reminder rules (`智能提醒`), work/lunch ho
 - `settings-minimize-to-tray` toggles `关闭窗口最小化到系统托盘` and persists `settings.minimizeToTray` to `sip-and-rest-data.json`.
 - `settings-clear-logs` clears all check-in and timed logs only after clicking `清空历史打卡记录` twice (`再次点击确认清空全部打卡记录`).
 - `settings-update-check-dev` reports the local-dev update status message when `检查更新` is clicked in an unpackaged run.
-- `persistence-migrations` migrates seeded v1, v2, or v3 `sip-and-rest-data.json` into `schemaVersion: 4` on launch while writing `sip-and-rest-data.json.v<version>-<timestamp>-<uuid>.bak` and preserving historical logs.
+- `persistence-migrations` migrates seeded v1 or v2 `sip-and-rest-data.json` into `schemaVersion: 3` on launch while writing `sip-and-rest-data.json.v<version>-<timestamp>-<uuid>.bak` and preserving historical logs.
 
 ## How to get to it (user POV)
 
@@ -59,11 +59,11 @@ Preconditions:
   Both `liveState.eventLogs` and `diskData.eventLogs` are empty (`[]`).
 - **Capture settings proof.** Run `node $CTL snapshot --session $SESSION --out "$EVIDENCE\settings\03-settings.aria.txt"` and `node $CTL screenshot --session $SESSION --out "$EVIDENCE\settings\03-settings.png"`.
 - **Shortcut to Events Workshop.** Click `前往提醒事件工坊` (`node $CTL click --session $SESSION --role button --name "前往提醒事件工坊"`) and `node $CTL wait --session $SESSION --text "提醒事件工坊"`.
-- **Verify v1/v2/v3-to-v4 migration (separate seeded launch).** Create a temporary legacy v1 JSON seed file containing `settings` (`waterIntervalMin: 30`, `dailyWaterGoalCups: 10`), `waterLogs` (1 item), and `breakLogs` (1 item), then launch with `--seed <v1-seed.json>`:
+- **Verify v1/v2-to-v3 migration (separate seeded launch).** Create a temporary legacy v1 JSON seed file containing `settings` (`waterIntervalMin: 30`, `dailyWaterGoalCups: 10`), `waterLogs` (1 item), and `breakLogs` (1 item), then launch with `--seed <v1-seed.json>`:
   - `$mig = node $CTL launch --seed "$env:TEMP\verify-sip-and-rest\v1-seed.json" | ConvertFrom-Json`
   - `node $CTL doctor --session $mig.sessionPath`
   - `node $CTL inspect-state --session $mig.sessionPath --out "$($mig.evidenceDir)\v1-migration\state.json"`
-  - Confirm `migrationBackupExists: true`, `v1BackupExists: true`, `migrationBackups` contains `sip-and-rest-data.json.v1-<timestamp>-<uuid>.bak`, `diskData.schemaVersion === 4`, `builtin-water` has `intervalMin: 30` and `dailyGoal: 10`, and `diskData.eventLogs.length === 2`.
+  - Confirm `migrationBackupExists: true`, `v1BackupExists: true`, `migrationBackups` contains `sip-and-rest-data.json.v1-<timestamp>-<uuid>.bak`, `diskData.schemaVersion === 3`, `builtin-water` has `intervalMin: 30` and `dailyGoal: 10`, and `diskData.eventLogs.length === 2`.
   - Clean up `$mig.sessionPath` with `node $CTL cleanup --session $mig.sessionPath`.
 
 ## Gotchas

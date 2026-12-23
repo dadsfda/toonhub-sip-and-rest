@@ -6,7 +6,7 @@
 
 - `electron/main.ts` 是 Electron 主进程入口，负责窗口管理、1 秒调度循环、FIFO 弹窗队列、全屏遮罩、系统托盘菜单、自动更新和 IPC 处理。
 - `electron/preload.ts` 通过 `contextBridge` 向渲染进程暴露 `window.sipApi`。
-- `electron/store.ts` 读写 `%APPDATA%/toonhub-sip-and-rest/sip-and-rest-data.json`，管理 `schemaVersion: 4` 持久化和 v1、v2、v3 数据的备份迁移。
+- `electron/store.ts` 管理 `userData/sip-and-rest-data.json` 的读写、校验、备份和迁移。当前格式版本以 `CURRENT_SCHEMA_VERSION` 为准。
 - `shared/types.ts`、`shared/characters.ts` 和 `shared/events.ts` 定义主进程与渲染进程共用的类型、4 位 3D 角色资料、内置事件、预设模板和调度计算函数。
 - `src/` 是渲染进程代码，通过 URL hash 区分 `#main`、`#toast` 和 `#overlay` 三个窗口视图。
 - `public/figurines/` 存放 4 张 3D 角色 WebP 图片。
@@ -36,11 +36,19 @@
 - 日常代码开发只运行构建和自动化测试。先执行 `npm run build`，构建通过后执行 `node --test`。测试使用构建产物。
 - 仅在用户明确要求调用 `$verify-sip-and-rest` 时使用该 Skill。日常开发不自动启动 Electron 或运行 `sip-ctl.mjs` 进行界面验证。
 
+## 数据库管理规范
+
+- 以上一正式发布标签的 `schemaVersion` 为 N。一个发布周期最多递增一次。没有持久化结构变化时保持 N，首次变更时升至 N + 1，正式发布前的后续功能共用该版本号。
+- 优先新增字段，尽量保持已上线字段的名称、类型、格式、单位和含义不变。确需变更时，显式识别并转换旧值，保留历史打卡记录。
+- 新字段必须有兼容默认值。同版本早期文件缺少新字段时在读取时补齐，正常保存时写回。尽量保留未知合法字段，已知字段仍须校验。
+- 迁移或有损转换前必须备份并校验原件。无法识别的高版本、数据损坏或迁移失败时停止加载，禁止用默认数据覆盖原件。
+- 安装版沿用原 `userData` 目录。未打包运行（`npm run dev`、`npm start`）默认使用 `%APPDATA%/toonhub-sip-and-rest-dev`，数据文件、角色图片和备份均隔离。保留显式指定的 `--user-data-dir`，验证时使用独立目录。
+- 发版前核对上一正式版本和本次格式版本，测试历史版本升级、同版本补默认值及未知字段保留、重复启动和迁移失败保护。
+
 ## 开发约束
 
 - 修改 `electron/` 或 `shared/` 后必须运行 `npm run build` 检查类型与打包。主进程代码不支持热更新。如需手动启动同一用户目录下的应用验证，必须先从系统托盘完全退出旧实例再重启。应用启用了 `app.requestSingleInstanceLock()`，旧实例仍在运行时启动新进程只会唤起旧窗口。
 - 新增或修改 `ReminderEvent` 字段时，必须同步更新 `shared/types.ts`、`shared/events.ts` 中的 `sanitizeDraft`、`electron/store.ts`、`electron/preload.ts` 和 `electron/main.ts` 的 IPC 处理器。
-- 变更持久化数据结构时必须递增 `schemaVersion`。迁移逻辑必须在写入新结构前自动备份旧数据文件，保留用户历史打卡记录。
 - 内置事件 `builtin-water` 和 `builtin-break` 允许编辑、关闭和恢复默认，禁止删除。
 - 提醒弹窗与全屏遮罩的 3D 角色只在单个事件的 `visual.characterId` 中配置，可选指定角色或 `auto`。值为 `auto` 时，主进程每次触发提醒随机抽取与上次不同的角色。不要恢复全局角色锁定开关。
 - 严格模式全屏遮罩仅在 `presentation.style` 为 `overlay` 且 `completion.mode` 为 `timed` 时生效，必须保留紧急退出快捷键 `Ctrl+Shift+Alt+E`。

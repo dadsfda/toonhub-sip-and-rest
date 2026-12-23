@@ -361,7 +361,7 @@ export function normalizeWorkHours(raw: unknown): WorkHoursRule[] {
   }
   const rules: WorkHoursRule[] = [];
   for (const item of raw) {
-    if (!item || typeof item !== 'object') continue;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     const rec = item as Record<string, unknown>;
     const start = typeof rec.start === 'string' ? normalizeHHMM(rec.start) : null;
     const end = typeof rec.end === 'string' ? normalizeHHMM(rec.end) : null;
@@ -374,7 +374,7 @@ export function normalizeWorkHours(raw: unknown): WorkHoursRule[] {
         ).sort()
       : [];
     if (!weekdays.length) continue;
-    rules.push({ weekdays, start, end });
+    rules.push({ ...rec, weekdays, start, end });
   }
   return rules
     .slice(0, 12)

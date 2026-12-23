@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { CHARACTER_POSES, deriveThemeColors, isBuiltInCharacterId } from '../shared/characters';
+import { normalizePetSettings } from '../shared/pet';
 import {
   AppSettings,
   BUILTIN_BREAK_ID,
@@ -10,6 +11,7 @@ import {
   CharacterId,
   CharacterPose,
   CustomCharacterMeta,
+  DEFAULT_PET_SETTINGS,
   DEFAULT_SETTINGS,
   DEFAULT_WORK_HOURS,
   DailyGoalState,
@@ -65,8 +67,12 @@ interface LegacyPersistedDataV1 {
   breakLogs?: LegacyBreakLogV1[];
 }
 
-export interface PersistedDataV5 {
-  schemaVersion: 5;
+// v1.1.0 shipped schema 2. This release cycle shares schema 3.
+export const CURRENT_SCHEMA_VERSION = 3;
+const MAX_BACKUP_FILES = 5;
+
+export interface PersistedData {
+  schemaVersion: typeof CURRENT_SCHEMA_VERSION;
   settings: AppSettings;
   events: ReminderEvent[];
   eventLogs: EventLog[];
@@ -87,7 +93,7 @@ function normalizeDailyGoalOverrides(raw: unknown, today: string = formatDateKey
         : 0;
     const stopped = value.stopped === true;
     if (extraGoal > 0 || stopped) {
-      out[eventId] = { dateKey: value.dateKey, extraGoal, stopped };
+      out[eventId] = { ...value, dateKey: value.dateKey, extraGoal, stopped };
     }
   }
   return out;
@@ -100,7 +106,10 @@ export function formatDateKey(date: Date = new Date()): string {
   return `${y}-${m}-${d}`;
 }
 
-function normalizeSettings(settings: Partial<AppSettings>): AppSettings {
+function normalizeSettings(
+  settings: Partial<AppSettings>,
+  validCustomCharacterIds?: ReadonlySet<string>
+): AppSettings {
   const minutes = settings.idleBreakMinutes;
   const placement =
     settings.toastPlacement === 'cursor' || settings.toastPlacement === 'display'
@@ -108,6 +117,8 @@ function normalizeSettings(settings: Partial<AppSettings>): AppSettings {
       : 'primary';
   const displayId = settings.toastDisplayId;
   return {
+    // Preserve extension fields, with normalized values taking precedence.
+    ...settings,
     launchAtStartup: settings.launchAtStartup === true,
     minimizeToTray: settings.minimizeToTray !== false,
     focusedEventId: typeof settings.focusedEventId === 'string'
@@ -123,6 +134,7 @@ function normalizeSettings(settings: Partial<AppSettings>): AppSettings {
     workHours: settings.workHours === undefined
       ? DEFAULT_WORK_HOURS.map((r) => ({ ...r, weekdays: [...r.weekdays] }))
       : normalizeWorkHours(settings.workHours),
+    pet: normalizePetSettings(settings.pet, validCustomCharacterIds),
   };
 }
 
@@ -148,6 +160,7 @@ function normalizeCustomCharacters(raw: unknown): CustomCharacterMeta[] {
     const colors = deriveThemeColors(typeof item.bg === 'string' ? item.bg : '#6EB5FF');
     seen.add(id);
     out.push({
+      ...item,
       id,
       name: typeof item.name === 'string' && item.name.trim() ? item.name.trim().slice(0, 24) : zhName,
       zhName,
@@ -169,14 +182,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export class LocalStore {
   private filePath: string;
-  private data: PersistedDataV5;
+  private data: PersistedData;
 
   constructor() {
     this.filePath = path.join(app.getPath('userData'), 'sip-and-rest-data.json');
     this.data = this.load();
   }
 
-  private migrateFromV1(parsed: LegacyPersistedDataV1): PersistedDataV5 {
+  private migrateFromV1(parsed: LegacyPersistedDataV1): PersistedData {
     const legacySettings = parsed.settings ?? {};
     const now = Date.now();
 
@@ -251,10 +264,11 @@ export class LocalStore {
       launchAtStartup: Boolean(legacySettings.launchAtStartup),
       minimizeToTray: legacySettings.minimizeToTray ?? true,
       focusedEventId: BUILTIN_WATER_ID,
+      pet: { ...DEFAULT_PET_SETTINGS },
     };
 
     return {
-      schemaVersion: 5,
+      schemaVersion: CURRENT_SCHEMA_VERSION,
       settings,
       events: [waterEvent, breakEvent],
       eventLogs: migratedLogs,
@@ -279,7 +293,7 @@ export class LocalStore {
       .map((ev, idx) => ({ ...ev, order: idx }));
   }
 
-  private readCurrent(parsed: PersistedDataV5): PersistedDataV5 {
+  private readCurrent(parsed: Record<string, unknown>): PersistedData {
     if (!isRecord(parsed.settings) || !Array.isArray(parsed.events) ||
         !Array.isArray(parsed.eventLogs) || !isRecord(parsed.triggeredSlots) ||
         !parsed.eventLogs.every(log => log && typeof log.eventId === 'string' && Number.isFinite(log.timestamp)) ||
@@ -289,7 +303,7 @@ export class LocalStore {
     const customCharacters = normalizeCustomCharacters(parsed.customCharacters);
     const customIds = new Set(customCharacters.map((c) => c.id));
     const ids = new Set<string>();
-    const events = this.ensureBuiltInEvents(parsed.events.map(ev => {
+    const events = this.ensureBuiltInEvents(parsed.events.map((ev: ReminderEvent) => {
       if (!ev || !ev.id || typeof ev.id !== 'string' || ids.has(ev.id) ||
           typeof ev.name !== 'string' || !ev.visual || !ev.presentation || !ev.completion ||
           typeof ev.visual.characterId !== 'string' ||
@@ -306,11 +320,8 @@ export class LocalStore {
       const charId = ev.visual.characterId;
       const validChar =
         charId === 'auto' || isBuiltInCharacterId(charId) || customIds.has(charId);
-      if (!validChar) {
-        const ver = parsed.schemaVersion as number;
-        if (ver === 2 || ver === 3) {
-          throw new Error('事件角色数据损坏');
-        }
+      if (!validChar && parsed.schemaVersion === 2) {
+        throw new Error('事件角色数据损坏');
       }
       ids.add(ev.id);
       return {
@@ -323,7 +334,7 @@ export class LocalStore {
         },
       };
     }));
-    const settings = normalizeSettings(parsed.settings);
+    const settings = normalizeSettings(parsed.settings, customIds);
     if (!events.some(e => e.id === settings.focusedEventId)) settings.focusedEventId = events[0].id;
     const validIds = new Set(events.map(e => e.id));
     const normalizedOverrides = normalizeDailyGoalOverrides(parsed.dailyGoalOverrides);
@@ -332,19 +343,50 @@ export class LocalStore {
     }
     return {
       ...parsed,
-      schemaVersion: 5,
+      schemaVersion: CURRENT_SCHEMA_VERSION,
       settings,
       events,
+      eventLogs: parsed.eventLogs,
+      triggeredSlots: parsed.triggeredSlots as Record<string, string>,
       dailyGoalOverrides: normalizedOverrides,
       customCharacters,
     };
   }
 
-  private load(): PersistedDataV5 {
+  private pruneOldBackups(): void {
+    try {
+      const dir = path.dirname(this.filePath);
+      const base = path.basename(this.filePath) + '.v';
+      const files = fs
+        .readdirSync(dir)
+        .filter((name) => name.startsWith(base) && name.endsWith('.bak'))
+        .map((name) => {
+          const full = path.join(dir, name);
+          const mtime = fs.statSync(full).mtimeMs;
+          return { full, mtime };
+        })
+        .sort((a, b) => b.mtime - a.mtime);
+      for (const stale of files.slice(MAX_BACKUP_FILES)) {
+        try {
+          fs.unlinkSync(stale.full);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    } catch {
+      // ignore cleanup failure
+    }
+  }
+
+  private load(): PersistedData {
     if (!fs.existsSync(this.filePath)) {
       return {
-        schemaVersion: 5,
-        settings: { ...DEFAULT_SETTINGS, workHours: DEFAULT_WORK_HOURS.map((r) => ({ ...r, weekdays: [...r.weekdays] })) },
+        schemaVersion: CURRENT_SCHEMA_VERSION,
+        settings: {
+          ...DEFAULT_SETTINGS,
+          workHours: DEFAULT_WORK_HOURS.map((r) => ({ ...r, weekdays: [...r.weekdays] })),
+          pet: { ...DEFAULT_PET_SETTINGS },
+        },
         events: createDefaultBuiltInEvents(),
         eventLogs: [],
         triggeredSlots: {},
@@ -357,10 +399,15 @@ export class LocalStore {
     const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
     if (!isRecord(parsed)) throw new Error('数据文件格式错误');
     const version = parsed.schemaVersion;
-    let data: PersistedDataV5;
-    if (version === 2 || version === 3 || version === 4 || version === 5) {
-      data = this.readCurrent(parsed as unknown as PersistedDataV5);
-      if (version === 5) return data;
+    let data: PersistedData;
+    if (
+      typeof version === 'number' &&
+      Number.isInteger(version) &&
+      version >= 2 &&
+      version <= CURRENT_SCHEMA_VERSION
+    ) {
+      data = this.readCurrent(parsed);
+      if (version === CURRENT_SCHEMA_VERSION) return data;
     } else if ((version === 1 || version === undefined) && !('events' in parsed) &&
         !('eventLogs' in parsed) && (Array.isArray(parsed.waterLogs) || Array.isArray(parsed.breakLogs)
           || (isRecord(parsed.settings) && ['waterIntervalMin', 'waterEnabled', 'breakEnabled', 'breakIntervalMin']
@@ -392,6 +439,7 @@ export class LocalStore {
     } finally {
       if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
     }
+    this.pruneOldBackups();
     return data;
   }
 
@@ -409,7 +457,7 @@ export class LocalStore {
     }
   }
 
-  getData(): PersistedDataV5 {
+  getData(): PersistedData {
     return this.data;
   }
 
@@ -466,6 +514,12 @@ export class LocalStore {
           : ev
       );
     }
+    if (this.data.settings.pet.characterId === id) {
+      this.data.settings = {
+        ...this.data.settings,
+        pet: { ...this.data.settings.pet, characterId: 'follow-focus' },
+      };
+    }
     this.save();
     return { removed: true, referencedEvents: referenced };
   }
@@ -475,7 +529,13 @@ export class LocalStore {
   }
 
   updateSettings(partial: Partial<AppSettings>): AppSettings {
-    this.data.settings = normalizeSettings({ ...this.data.settings, ...partial });
+    const customIds = new Set(this.data.customCharacters.map((c) => c.id));
+    const merged: Partial<AppSettings> = {
+      ...this.data.settings,
+      ...partial,
+      ...(partial.pet ? { pet: { ...this.data.settings.pet, ...partial.pet } } : {}),
+    };
+    this.data.settings = normalizeSettings(merged, customIds);
     this.save();
     return this.data.settings;
   }
@@ -521,6 +581,13 @@ export class LocalStore {
     const updated: ReminderEvent = {
       ...prev,
       ...clean,
+      // Keep existing extensions only within the same schedule/completion variant.
+      schedule: prev.schedule.type === clean.schedule.type
+        ? { ...prev.schedule, ...clean.schedule } : clean.schedule,
+      completion: prev.completion.mode === clean.completion.mode
+        ? { ...prev.completion, ...clean.completion } : clean.completion,
+      presentation: { ...prev.presentation, ...clean.presentation },
+      visual: { ...prev.visual, ...clean.visual },
       updatedAt: Date.now(),
     };
     this.data.events[idx] = updated;
@@ -698,7 +765,10 @@ export class LocalStore {
     if (!ev || ev.completion.dailyGoal <= 0) return false;
     const prev = this.data.dailyGoalOverrides[eventId];
     const extraGoal = prev && prev.dateKey === today ? prev.extraGoal : 0;
-    const next: DailyGoalState = { dateKey: today, extraGoal, stopped: true };
+    const next: DailyGoalState = {
+      ...(prev?.dateKey === today ? prev : {}),
+      dateKey: today, extraGoal, stopped: true,
+    };
     this.data.dailyGoalOverrides[eventId] = next;
     if (!this.save()) {
       if (prev) this.data.dailyGoalOverrides[eventId] = prev;
@@ -730,6 +800,7 @@ export class LocalStore {
     }
     const nextExtra = Math.min(max - ev.completion.dailyGoal, prevExtra + cleanDelta);
     this.data.dailyGoalOverrides[eventId] = {
+      ...(prev?.dateKey === today ? prev : {}),
       dateKey: today,
       extraGoal: nextExtra,
       stopped: false,

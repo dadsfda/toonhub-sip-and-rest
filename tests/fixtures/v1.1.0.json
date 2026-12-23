@@ -1,0 +1,98 @@
+{
+  "schemaVersion": 2,
+  "settings": {
+    "launchAtStartup": false,
+    "minimizeToTray": true,
+    "focusedEventId": "builtin-water"
+  },
+  "events": [
+    {
+      "id": "builtin-water",
+      "builtIn": true,
+      "name": "喝水提醒",
+      "enabled": true,
+      "pinned": true,
+      "order": 0,
+      "schedule": {
+        "type": "interval",
+        "intervalMin": 45
+      },
+      "completion": {
+        "mode": "check_in",
+        "dailyGoal": 8,
+        "unit": "杯",
+        "actionLabel": "喝了一杯 +1"
+      },
+      "presentation": {
+        "style": "toast",
+        "strictMode": false,
+        "snoozeMinutes": 5
+      },
+      "visual": {
+        "icon": "droplets",
+        "characterId": "auto",
+        "promptText": "就是你！现在立刻喝一口水 💧",
+        "subText": "保持水分在线，专注更有状态"
+      },
+      "createdAt": 1797814740000,
+      "updatedAt": 1797814740000
+    },
+    {
+      "id": "builtin-break",
+      "builtIn": true,
+      "name": "护眼休息",
+      "enabled": true,
+      "pinned": true,
+      "order": 1,
+      "schedule": {
+        "type": "daily",
+        "times": [
+          "09:00"
+        ],
+        "weekdays": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ]
+      },
+      "completion": {
+        "mode": "timed",
+        "durationMin": 5,
+        "dailyGoal": 0,
+        "unit": "次",
+        "actionLabel": "开始休息"
+      },
+      "presentation": {
+        "style": "toast",
+        "strictMode": false,
+        "snoozeMinutes": 5
+      },
+      "visual": {
+        "icon": "coffee",
+        "characterId": "auto",
+        "promptText": "辛苦啦！先歇一小会儿，充个电再战~",
+        "subText": "远眺窗外 20 秒、放松肩颈、顺手喝一口温水吧"
+      },
+      "createdAt": 1797814740000,
+      "updatedAt": 1797814740000
+    }
+  ],
+  "eventLogs": [
+    {
+      "id": "34703c47-f33b-44a7-984c-cb84db16ebcf",
+      "eventId": "builtin-water",
+      "eventNameSnapshot": "喝水提醒",
+      "timestamp": 1797814740000,
+      "dateKey": "2026-12-21",
+      "mode": "check_in",
+      "status": "completed"
+    }
+  ],
+  "triggeredSlots": {
+    "builtin-break::2026-12-21@09:00": "2026-12-21"
+  }
+}

@@ -9,6 +9,7 @@ import { DashboardView } from './components/DashboardView';
 import { SettingsView } from './components/SettingsView';
 import { ToastView } from './components/ToastView';
 import { OverlayView } from './components/OverlayView';
+import { PetView } from './components/PetView';
 
 const INITIAL_STATE: RuntimeState = {
   paused: false,
@@ -81,6 +82,10 @@ export const App: React.FC = () => {
 
   if (route === 'overlay-mirror') {
     return <OverlayView state={state} mirror />;
+  }
+
+  if (route === 'pet') {
+    return <PetView state={state} />;
   }
 
   const hero = resolveActiveHero(state, nowMs);

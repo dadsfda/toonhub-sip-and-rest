@@ -45,6 +45,6 @@ Preconditions:
 - Checking in on an interval event already resets its countdown timer back to its full interval; conversely, clicking `撤销` removes the latest log today without restoring the previous countdown or clearing an active 4.5s celebration banner.
 - When `state.paused && !state.userPaused` (locked, suspended, or OS DND sync active without manual pause), the top-right pause button displays `state.pauseLabel` (joined with ` · `) and is `disabled`.
 - Clicking `开始休息` (or `开始` on a timed event card) immediately launches the fullscreen `#overlay` window; if you only want to switch focus to `护眼休息`, click the card body (`--text "护眼休息"`), not the `开始` button.
-- The `sip-and-rest-data.json` file (`schemaVersion: 4`) is not written on a brand-new empty `user-data` directory until the first state mutation occurs (e.g., first check-in or focus change).
+- The `sip-and-rest-data.json` file (`schemaVersion: 3`) is not written on a brand-new empty `user-data` directory until the first state mutation occurs (e.g., first check-in or focus change).
 - Tray menu check-in and pause-duration submenu actions are native Windows menus outside CDP; report tray-triggered entries separately if asked to verify tray behavior.
 - Achievement badges (`里程碑徽章`) are rendered only in `健康看板`, not on `今日陪伴`.

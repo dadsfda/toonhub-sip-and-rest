@@ -15,7 +15,7 @@ Read the maintained feature map in [`features/README.md`](./features/README.md) 
   - `#main` — main companion window (`今日陪伴`, `提醒事件`, `健康看板`, `设置`)
   - `#toast` — frameless always-on-top bottom-right popup window
   - `#overlay` — fullscreen rest/focus overlay window (supports strict non-skippable mode; secondary monitors load read-only `#overlay-mirror` when `overlayScope` is `all`)
-- **Secondary surfaces:** Windows system tray menu (`Tray`), `sip-asset://character/...` custom character images, and local JSON persistence (`sip-and-rest-data.json`, `schemaVersion: 4`).
+- **Secondary surfaces:** Windows system tray menu (`Tray`), `sip-asset://character/...` custom character images, and local JSON persistence (`sip-and-rest-data.json`, `schemaVersion: 3`).
 - **Side-by-side isolation:** `electron/main.ts` calls `app.requestSingleInstanceLock()`, which locks on Chromium's `userData` directory. Passing `--user-data-dir=<disposable-dir>` and a dedicated `--remote-debugging-port=<port>` gives each verification run its own single-instance lock and its own `sip-and-rest-data.json`. It will **never** touch `%APPDATA%\toonhub-sip-and-rest\sip-and-rest-data.json` or an already-running user instance.
 - **Refuse double-driving:** Never attach to an Electron process that was not started by your current verification run's `launch` command.
 
@@ -33,7 +33,7 @@ $EVIDENCE = $launch.evidenceDir
 - **What `launch` does:**
   1. Verifies `dist/index.html`, `dist-electron/main.cjs`, and `dist-electron/preload.cjs` exist.
   2. Allocates a free localhost CDP port and creates a disposable profile at `%TEMP%\verify-sip-and-rest\sessions\<run-id>\user-data`.
-  3. Optionally copies `--seed <path-to-json>` into `user-data\sip-and-rest-data.json` **before** Electron starts (use this to test v1/v2/v3-to-v4 migration or pre-populated dashboard history).
+  3. Optionally copies `--seed <path-to-json>` into `user-data\sip-and-rest-data.json` **before** Electron starts (use this to test v1/v2-to-v3 migration or pre-populated dashboard history).
   4. Spawns `node_modules\electron\dist\electron.exe . --remote-debugging-port=<port> --user-data-dir=<userDataDir>`.
   5. Waits up to 20 s for **usable readiness** (not just an open TCP port): `#main` is attached, `window.sipApi.getState()` resolves with at least the two built-in events (`builtin-water`, `builtin-break`), and the React navigation bar (`今日陪伴`, `提醒事件`) is rendered.
   - Note: Some automated Windows shell runners terminate detached child processes when a command exits. If `doctor` reports `pidAlive: false` in the next command, run `launch` → `doctor` → drive → `cleanup` inside a single PowerShell script invocation (`try { ... } finally { node $CTL cleanup --session $SESSION }`).

@@ -66,6 +66,8 @@
 
 ## 本地开发与打包
 
+`npm run dev` 和 `npm start` 共用 `%APPDATA%\toonhub-sip-and-rest-dev`。打包后的应用沿用原有 `userData` 目录。两个环境的提醒、打卡记录、角色图片和备份互相独立。新开发目录首次使用时加载默认设置，第一次保存时生成 `sip-and-rest-data.json`。
+
 ```bash
 # 1. 安装依赖
 npm install
@@ -86,6 +88,8 @@ npm run package
 ---
 
 ## 发布新版本（同步通知已安装主机）
+
+发布前按[数据库管理规范](AGENTS.md#数据库管理规范)核对格式版本，验证上一正式版升级及同版本文件兼容性。
 
 1. 修改 `package.json` 中的 `"version"`（例如 `1.0.0` → `1.0.1`）。
 2. 运行 `npm run package:installer` 生成新版安装包与 `latest.yml`。

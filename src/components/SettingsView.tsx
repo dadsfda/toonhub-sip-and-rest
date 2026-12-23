@@ -8,10 +8,22 @@ import {
   Monitor,
   Plus,
   RefreshCw,
+  RotateCcw,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
+import { CHARACTERS } from '../../shared/characters';
 import { WEEKDAY_LABELS, WORK_WEEKDAYS } from '../../shared/events';
-import { AppSettings, DEFAULT_WORK_HOURS, RuntimeState, WorkHoursRule } from '../../shared/types';
+import { PET_SIZE_SPECS } from '../../shared/pet';
+import {
+  AppSettings,
+  DEFAULT_PET_SETTINGS,
+  DEFAULT_WORK_HOURS,
+  PetSettings,
+  PetSize,
+  RuntimeState,
+  WorkHoursRule,
+} from '../../shared/types';
 import { ActiveHeroContext } from '../utils/stats';
 import { CustomCharacterSection } from './CustomCharacterSection';
 
@@ -23,6 +35,7 @@ interface SettingsViewProps {
 
 export const SettingsView: React.FC<SettingsViewProps> = ({ state, hero, onOpenEvents }) => {
   const s = state.settings;
+  const pet: PetSettings = s.pet ?? DEFAULT_PET_SETTINGS;
   const workHours = Array.isArray(s.workHours) ? s.workHours : [];
   const displays = Array.isArray(state.displays) ? state.displays : [];
   const customCharacters = Array.isArray(state.customCharacters) ? state.customCharacters : [];
@@ -33,6 +46,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ state, hero, onOpenE
 
   const update = (partial: Partial<AppSettings>) => {
     window.sipApi.updateSettings(partial);
+  };
+
+  const updatePet = (patch: Partial<PetSettings>) => {
+    update({ pet: { ...pet, ...patch } });
   };
 
   const updateWorkRule = (index: number, patch: Partial<WorkHoursRule>) => {
@@ -294,6 +311,106 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ state, hero, onOpenE
               ))}
             </div>
           )}
+        </section>
+
+        {/* Desktop Pet Mode */}
+        <section className="lg:col-span-2 rounded-3xl bg-black/20 border border-white/20 p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-extrabold flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-amber-200" />
+                轻桌宠常驻模式
+              </h3>
+              <p className="mt-1 text-[11px] text-white/75">
+                在桌面角落常驻迷你 3D 角色陪伴：悬停挥手并浮出快捷打卡胶囊，单击说台词，双击打开主界面，支持拖拽吸附与右键菜单。
+              </p>
+            </div>
+            <label className="inline-flex items-center gap-2 text-xs font-bold cursor-pointer">
+              <input
+                type="checkbox"
+                className="w-4 h-4 accent-white cursor-pointer"
+                checked={pet.enabled}
+                onChange={(e) => updatePet({ enabled: e.target.checked })}
+              />
+              开启轻桌宠
+            </label>
+          </div>
+
+          <div className="grid gap-3 lg:grid-cols-3">
+            <div className="rounded-2xl bg-black/15 p-3.5 space-y-2">
+              <label className="flex items-center justify-between gap-2 text-xs font-bold">
+                桌宠角色
+                <select
+                  value={pet.characterId}
+                  onChange={(e) => updatePet({ characterId: e.target.value })}
+                  className="rounded-lg bg-white px-2 py-1.5 text-slate-800 max-w-[170px]"
+                >
+                  <option value="follow-focus">跟随今日焦点事件</option>
+                  {CHARACTERS.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.zhName}
+                    </option>
+                  ))}
+                  {customCharacters.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.zhName}（自定义）
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <p className="text-[11px] text-white/80 leading-relaxed">
+                仅控制桌面小人外观，不影响各事件单独设置的提醒弹窗角色。
+              </p>
+            </div>
+
+            <div className="rounded-2xl bg-black/15 p-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs font-bold">
+                <span>桌宠尺寸</span>
+                <div className="inline-flex items-center gap-1 rounded-xl bg-black/25 p-1">
+                  {(['sm', 'md', 'lg'] as PetSize[]).map((sz) => (
+                    <button
+                      key={sz}
+                      type="button"
+                      onClick={() => updatePet({ size: sz })}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${
+                        pet.size === sz
+                          ? 'bg-white text-slate-900 shadow-sm'
+                          : 'text-white/80 hover:text-white'
+                      }`}
+                    >
+                      {sz === 'sm' ? '小' : sz === 'md' ? '中' : '大'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <p className="text-[11px] text-white/80 leading-relaxed">
+                当前档位：{PET_SIZE_SPECS[pet.size].label}（透明空白区点击穿透，不干扰桌面操作）。
+              </p>
+            </div>
+
+            <div className="rounded-2xl bg-black/15 p-3.5 space-y-2.5">
+              <label className="flex items-center justify-between gap-2 text-xs font-bold cursor-pointer">
+                窗口置顶显示
+                <input
+                  type="checkbox"
+                  className="w-4 h-4 accent-white cursor-pointer"
+                  checked={pet.alwaysOnTop}
+                  onChange={(e) => updatePet({ alwaysOnTop: e.target.checked })}
+                />
+              </label>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-white/80">全屏休息遮罩时自动避让隐藏</span>
+                <button
+                  type="button"
+                  onClick={() => window.sipApi.resetPetPosition()}
+                  className="shrink-0 px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-[11px] font-bold inline-flex items-center gap-1 transition"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  重置位置
+                </button>
+              </div>
+            </div>
+          </div>
         </section>
 
         {/* Custom Character Workshop */}

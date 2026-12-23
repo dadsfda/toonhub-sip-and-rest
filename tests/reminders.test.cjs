@@ -16,10 +16,25 @@ function session(options = {}) {
   const powerMonitor = new EventEmitter();
   const screen = new EventEmitter();
   const primary = { id: 1, bounds: {}, workArea: { x: 0, y: 0, width: 1920, height: 1040 } };
-  const view = { menuBuilds: 0, messages: 0, overlayShows: 0, primary, cursor: primary, displays: [primary], visible: false, reveals: 0 };
+  const view = {
+    menuBuilds: 0,
+    messages: 0,
+    petMessages: 0,
+    petShows: 0,
+    petDestroys: 0,
+    contextMenuPopups: 0,
+    lastPopupMenu: null,
+    overlayShows: 0,
+    primary,
+    cursor: primary,
+    cursorPoint: { x: 5, y: 6 },
+    displays: [primary],
+    visible: false,
+    reveals: 0,
+  };
   screen.getPrimaryDisplay = () => primary;
   screen.getAllDisplays = () => view.displays;
-  screen.getCursorScreenPoint = () => ({ x: 5, y: 6 });
+  screen.getCursorScreenPoint = () => view.cursorPoint;
   screen.getDisplayNearestPoint = () => view.cursor;
   const input = { seconds: 0, reads: 0 };
   powerMonitor.getSystemIdleTime = () => {
@@ -28,55 +43,112 @@ function session(options = {}) {
   };
   let menu, ready, error;
   const files = options.files ?? new Map();
-  const filename = path.join('/test', 'sip-and-rest-data.json');
-  if (options.seed) files.set(filename, options.seed);
-  const windows = {}, handlers = {}, timers = [];
+  const appData = path.resolve('/test');
+  const paths = { appData, userData: options.userDataDir ?? path.join(appData, 'toonhub-sip-and-rest') };
+  let filename;
+  const windows = {}, handlers = {}, listeners = {}, timers = [];
   const overlayList = [];
+  let petWin = null;
   let dndResponder = null;
   let dndSpawns = 0;
   let dndKilled = false;
   const noop = () => {};
   class Window {
-    webContents = { send: () => { view.messages++; } };
     constructor(config) {
       this.isToast = config.width === 430;
-      this.isOverlay = config.fullscreen;
+      this.isOverlay = Boolean(config.fullscreen);
+      this.isPet = config.focusable === false && config.transparent === true;
       this.visible = false;
+      this.destroyed = false;
       this.url = '';
+      this.alwaysOnTop = Boolean(config.alwaysOnTop);
+      this.ignoreMouse = null;
+      this.bounds = {
+        x: config.x ?? 0,
+        y: config.y ?? 0,
+        width: config.width ?? 0,
+        height: config.height ?? 0,
+      };
+      this.webContents = {
+        send: () => {
+          view.messages++;
+          if (this.isPet) view.petMessages++;
+        },
+      };
       if (this.isOverlay) overlayList.push(this);
+      if (this.isPet) petWin = this;
     }
     loadURL(url) {
       this.url = url;
       const hash = url.split('#')[1];
       windows[hash] = this.webContents;
+      if (hash === 'pet') {
+        this.isPet = true;
+        petWin = this;
+      }
     }
     once(_, cb) {
       if ((options.deferToast && this.isToast) || (options.deferOverlay && this.isOverlay)) ready = cb;
       else cb();
     }
-    setPosition(x, y) { view.bounds = { x, y, width: 430, height: 264 }; }
-    getBounds() { return view.bounds; }
-    isVisible() { return this.isToast ? view.visible : this.isOverlay ? this.visible : !options.hidden; }
+    setPosition(x, y) {
+      this.bounds = { ...this.bounds, x, y };
+      if (this.isToast) view.bounds = { x, y, width: 430, height: 264 };
+    }
+    getPosition() { return [this.bounds.x, this.bounds.y]; }
+    setBounds(b) { this.bounds = { ...this.bounds, ...b }; }
+    getBounds() { return this.isToast ? view.bounds : { ...this.bounds }; }
+    isVisible() {
+      if (this.isPet) return this.visible && !this.destroyed;
+      return this.isToast ? view.visible : this.isOverlay ? this.visible : !options.hidden;
+    }
     show() {
       this.visible = true;
       if (this.isOverlay) view.overlayShows++;
     }
-    showInactive() { view.visible = true; view.reveals++; }
+    showInactive() {
+      if (this.isPet) {
+        this.visible = true;
+        view.petShows++;
+      } else {
+        view.visible = true;
+        view.reveals++;
+      }
+    }
     hide() {
       this.visible = false;
       if (this.webContents === windows.toast) view.visible = false;
     }
-    isDestroyed() { return false; }
+    destroy() {
+      this.destroyed = true;
+      this.visible = false;
+      if (this.isPet) view.petDestroys++;
+    }
+    isDestroyed() { return this.destroyed; }
+    setAlwaysOnTop(flag) { this.alwaysOnTop = Boolean(flag); }
+    setIgnoreMouseEvents(ignore, opts) { this.ignoreMouse = { ignore: Boolean(ignore), forward: Boolean(opts?.forward) }; }
   }
-  for (const method of ['on', 'focus',
-    'setFullScreen', 'setBounds', 'setAlwaysOnTop', 'setClosable']) Window.prototype[method] = noop;
+  for (const method of ['on', 'focus', 'moveTop',
+    'setFullScreen', 'setClosable']) Window.prototype[method] = noop;
   const electron = {
     app: {
-      quit: noop, requestSingleInstanceLock: () => true, on: noop, getVersion: () => 'test',
-      whenReady: () => ({ then: cb => cb() }), getPath: () => '/test',
+      quit: noop, on: noop, getVersion: () => 'test',
+      isPackaged: options.packaged ?? false,
+      commandLine: { hasSwitch: key => key === 'user-data-dir' && Boolean(options.userDataDir) },
+      getPath: name => paths[name],
+      setPath: (name, value) => { paths[name] = value; },
+      requestSingleInstanceLock: () => {
+        filename = path.join(paths.userData, 'sip-and-rest-data.json');
+        if (options.seed !== undefined) files.set(filename, options.seed);
+        return true;
+      },
+      whenReady: () => ({ then: cb => cb() }),
     },
     BrowserWindow: Window,
-    ipcMain: { handle: (key, cb) => { handlers[key] = cb; } },
+    ipcMain: {
+      handle: (key, cb) => { handlers[key] = cb; },
+      on: (key, cb) => { listeners[key] = cb; },
+    },
     globalShortcut: { register: (key, cb) => { escape = cb; } },
     protocol: { registerSchemesAsPrivileged: noop, handle: noop },
     Tray: class { on() {} setToolTip() {} setContextMenu() {} },
@@ -88,7 +160,18 @@ function session(options = {}) {
         resize: () => ({ toPNG: () => buf }),
       }),
     },
-    Menu: { buildFromTemplate: items => { menu = items; view.menuBuilds++; } },
+    Menu: {
+      buildFromTemplate: items => {
+        menu = items;
+        view.menuBuilds++;
+        return {
+          popup: () => {
+            view.contextMenuPopups++;
+            view.lastPopupMenu = items;
+          },
+        };
+      },
+    },
     screen, powerMonitor, dialog: { showErrorBox: (_, message) => { error = message; } },
   };
   const dndState = { code: 0, fail: false };
@@ -120,7 +203,17 @@ function session(options = {}) {
     'node:fs': {
       existsSync: key => files.has(key) || Array.from(files.keys()).some(k => k.startsWith(key + path.sep)),
       mkdirSync: noop,
-      statSync: key => ({ isFile: () => files.has(key), size: files.has(key) ? (Buffer.isBuffer(files.get(key)) ? files.get(key).length : Buffer.byteLength(files.get(key))) : 0 }),
+      readdirSync: dir => {
+        const prefix = dir.endsWith(path.sep) ? dir : dir + path.sep;
+        return Array.from(files.keys())
+          .filter(k => k.startsWith(prefix) && !k.slice(prefix.length).includes(path.sep))
+          .map(k => k.slice(prefix.length));
+      },
+      statSync: key => ({
+        isFile: () => files.has(key),
+        size: files.has(key) ? (Buffer.isBuffer(files.get(key)) ? files.get(key).length : Buffer.byteLength(files.get(key))) : 0,
+        mtimeMs: files.has(key) ? (options.mtimes?.get(key) ?? now) : 0,
+      }),
       readFileSync: key => files.get(key),
       unlinkSync: key => files.delete(key),
       rmSync: dir => {
@@ -191,6 +284,9 @@ function session(options = {}) {
     signal: name => powerMonitor.emit(name), jump: seconds => { now += seconds * 1000; },
     dnd: dndState, pollDnd, dndStats: () => ({ spawns: dndSpawns, killed: dndKilled }),
     overlays: () => overlayList,
+    pet: () => petWin,
+    petCall: (key, ...args) => handlers[key]({ sender: windows.pet }, ...args),
+    petSend: (key, ...args) => listeners[key]({ sender: windows.pet }, ...args),
     mirrorAct: (payload, action) => handlers['reminder:action']({ sender: windows['overlay-mirror'] }, payload.displayId, action),
   };
 }
@@ -647,25 +743,54 @@ test('复用窗口按当前鼠标定位，拔屏回退主屏，显示中不追�
   assert.equal(state().activeToast.displayId, id);
 });
 
+// Frozen output from the v1.1.0 store, independent of new schema defaults.
 function legacyData() {
-  const s = session();
-  s.call('event:check-in', water);
-  s.call('event:update', rest, { schedule: daily });
-  s.advance(1);
-  const data = s.disk();
-  data.schemaVersion = 2;
-  for (const ev of data.events) delete ev.presentation.snoozeLimit;
-  delete data.settings.idleBreakEnabled;
-  delete data.settings.idleBreakMinutes;
-  delete data.settings.toastPlacement;
-  return data;
+  return JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/v1.1.0.json'), 'utf8'));
 }
+
+test('开发、安装版和显式目录分开加锁、保存和迁移', () => {
+  const files = new Map();
+  const prodFile = path.resolve('/test/toonhub-sip-and-rest/sip-and-rest-data.json');
+  const seed = JSON.stringify(legacyData());
+  files.set(prodFile, seed);
+  const dev = session({ files });
+  assert.equal(dev.filename, path.resolve('/test/toonhub-sip-and-rest-dev/sip-and-rest-data.json'));
+  assert.equal(dev.state().eventLogs.length, 0);
+  dev.call('event:check-in', water);
+  assert.equal(dev.disk().schemaVersion, legacyData().schemaVersion + 1);
+  assert.equal(files.get(prodFile), seed);
+  const devCopy = files.get(dev.filename);
+  const prod = session({ files, packaged: true });
+  assert.equal(prod.filename, prodFile);
+  assert.deepEqual(prod.disk().eventLogs, legacyData().eventLogs);
+  assert.ok([...files.keys()].some(k => k.startsWith(prodFile + '.v2-') && files.get(k) === seed));
+  assert.equal(files.get(dev.filename), devCopy);
+  const userDataDir = path.resolve('/test/isolated');
+  const isolated = session({ files, userDataDir });
+  assert.equal(isolated.filename, path.join(userDataDir, 'sip-and-rest-data.json'));
+  assert.equal(isolated.state().eventLogs.length, 0);
+  isolated.call('settings:update', { minimizeToTray: false });
+  assert.equal(session({ files }).state().settings.minimizeToTray, true);
+});
+
+test('未发布的高版本文件按未知格式保护，开发启动不加载旧目录', () => {
+  for (const schemaVersion of [4, 5, 6]) {
+    const seed = JSON.stringify({ ...legacyData(), schemaVersion });
+    const prod = session({ packaged: true, seed });
+    assert.ok(prod.error);
+    const dev = session({ files: prod.files });
+    assert.equal(dev.error, undefined);
+    dev.call('event:check-in', water);
+    assert.equal(dev.disk().schemaVersion, 3);
+    assert.equal(dev.files.get(prod.filename), seed);
+  }
+});
 
 test('v2 备份升级保留事件、记录和时间槽，重启仅保留持久化偏好', () => {
   const data = legacyData();
   const seed = JSON.stringify(data);
   const s = session({ seed });
-  assert.equal(s.disk().schemaVersion, 5);
+  assert.equal(s.disk().schemaVersion, 3);
   assert.deepEqual(s.disk().dailyGoalOverrides, {});
   assert.deepEqual(s.disk().eventLogs, data.eventLogs);
   assert.deepEqual(s.disk().triggeredSlots, data.triggeredSlots);
@@ -676,6 +801,13 @@ test('v2 备份升级保留事件、记录和时间槽，重启仅保留持久�
   assert.equal(s.disk().settings.dndSyncEnabled, false);
   assert.equal(s.disk().settings.workHoursEnabled, false);
   assert.equal(s.disk().settings.overlayScope, 'primary');
+  assert.deepEqual(s.disk().settings.pet, {
+    enabled: false,
+    characterId: 'follow-focus',
+    size: 'md',
+    alwaysOnTop: true,
+    position: null,
+  });
   assert.deepEqual(s.disk().customCharacters, []);
   const backup = [...s.files.keys()].find(k => k.endsWith('.bak'));
   assert.equal(s.files.get(backup), seed);
@@ -690,17 +822,18 @@ test('v2 备份升级保留事件、记录和时间槽，重启仅保留持久�
   assert.equal(s.files.size, 2);
 });
 
-test('v1 直接升级到 v5，保留两类历史记录和备份', () => {
+test('v1 直接升级到 v3，保留两类历史记录和备份', () => {
   const seed = JSON.stringify({
     settings: { waterIntervalMin: 35, useFullscreenOverlay: true },
     waterLogs: [{ id: 'one', timestamp: 1000 }],
     breakLogs: [{ id: 'two', timestamp: 2000, status: 'skipped', durationSec: 5 }],
   });
   const s = session({ seed });
-  assert.equal(s.disk().schemaVersion, 5);
+  assert.equal(s.disk().schemaVersion, 3);
   assert.deepEqual(s.disk().dailyGoalOverrides, {});
   assert.deepEqual(s.disk().eventLogs.map(e => e.id), ['one', 'two']);
   assert.equal(s.disk().events[0].schedule.intervalMin, 35);
+  assert.equal(s.disk().settings.pet.enabled, false);
   assert.ok([...s.files.values()].includes(seed));
 });
 
@@ -786,7 +919,7 @@ test('空闲阈值、位置与推迟上限校验，改名和恢复默认保留�
 });
 
 // Phase 3 tests
-test('v3 升级到 v5 生成备份并补齐默认设置', () => {
+test('早期 v3 读取时补齐默认值，普通保存写回且重启不重复备份', () => {
   const base = legacyData();
   base.schemaVersion = 3;
   base.settings.idleBreakEnabled = true;
@@ -795,18 +928,24 @@ test('v3 升级到 v5 生成备份并补齐默认设置', () => {
   for (const ev of base.events) ev.presentation.snoozeLimit = 2;
   const seed = JSON.stringify(base);
   const s = session({ seed });
-  assert.equal(s.disk().schemaVersion, 5);
+  assert.equal(s.files.get(s.filename), seed);
+  assert.equal(s.state().settings.pet.enabled, false);
+  assert.equal(s.state().events[0].presentation.previewSeconds, 30);
+  s.call('settings:update', { minimizeToTray: false });
+  assert.equal(s.disk().schemaVersion, 3);
   assert.deepEqual(s.disk().dailyGoalOverrides, {});
   assert.equal(s.disk().settings.idleBreakMinutes, 7);
   assert.equal(s.disk().settings.toastPlacement, 'cursor');
   assert.equal(s.disk().settings.dndSyncEnabled, false);
   assert.equal(s.disk().settings.workHoursEnabled, false);
   assert.equal(s.disk().settings.overlayScope, 'primary');
+  assert.equal(s.disk().settings.pet.enabled, false);
   assert.equal(s.disk().events[0].presentation.previewSeconds, 30);
   assert.equal(s.disk().events[0].presentation.snoozeLimit, 2);
-  assert.equal(s.files.size, 2);
+  assert.equal(s.files.size, 1);
   const second = session({ files: s.files });
-  assert.equal(second.files.size, 2);
+  assert.equal(second.state().settings.minimizeToTray, false);
+  assert.equal(second.files.size, 1);
 });
 
 test('Windows 勿扰联动：关闭不启动进程，与手动暂停重叠互不覆盖，异常静默降级', () => {
@@ -978,6 +1117,7 @@ test('自定义角色导入校验、绑定事件、删除回退 auto 并清理�
   assert.equal(imported.ok, true);
   assert.equal(s.state().customCharacters.length, 1);
   const customId = s.state().customCharacters[0].id;
+  assert.ok(s.files.has(path.join(path.dirname(s.filename), 'characters', customId, 'idle.png')));
   s.call('event:update', water, { visual: { ...s.state().events[0].visual, characterId: customId } });
 
   // Delete without fallback returns referenced events
@@ -1019,20 +1159,43 @@ test('自定义角色支持导入真实 WebP（绕过 nativeImage 不支持 WebP
   assert.equal(okRes.state.customCharacters[0].poses.idle, 'idle.webp');
 });
 
-test('v4 升级到 v5 自动备份并保留事件、记录与自定义字段', () => {
+test('同版本更新设置、编辑事件后保留未知字段，已知字段仍做校验', () => {
   const base = legacyData();
-  base.schemaVersion = 4;
-  delete base.dailyGoalOverrides;
-  base.settings.dndSyncEnabled = true;
-  base.customCharacters = [];
-  const seed = JSON.stringify(base);
-  const s = session({ seed });
-  assert.equal(s.disk().schemaVersion, 5);
-  assert.deepEqual(s.disk().dailyGoalOverrides, {});
-  assert.equal(s.disk().settings.dndSyncEnabled, true);
-  assert.deepEqual(s.disk().eventLogs, base.eventLogs);
-  const backup = [...s.files.keys()].find(k => k.includes('.v4-') && k.endsWith('.bak'));
-  assert.equal(s.files.get(backup), seed);
+  base.schemaVersion = 3;
+  base.future = { tags: [1, 2] };
+  base.settings.future = 'settings';
+  base.settings.pet = { size: 'invalid', future: 'pet', position: { x: 1, y: 2, displayId: 1, future: 7 } };
+  base.settings.workHours = [{ start: '9:00', end: '12:00', weekdays: [1], future: 'rule' }];
+  base.customCharacters = [{ id: 'cat', zhName: '橘座', poses: { idle: 'idle.png' }, future: 'cat' }];
+  base.dailyGoalOverrides = { [water]: { dateKey: '2026-12-21', extraGoal: 1, stopped: false, future: 42 } };
+  const ev = base.events[0];
+  ev.visual.characterId = 'cat';
+  for (const item of [ev, ev.visual, ev.schedule, ev.completion, ev.presentation]) item.future = 'keep';
+  const s = session({ seed: JSON.stringify(base) });
+  s.call('settings:update', { pet: { alwaysOnTop: false } });
+  s.call('event:update', water, { name: '补水' });
+  const data = s.disk();
+  assert.deepEqual(data.future, base.future);
+  assert.equal(data.settings.future, 'settings');
+  assert.equal(data.settings.pet.future, 'pet');
+  assert.equal(data.settings.pet.position.future, 7);
+  assert.equal(data.settings.pet.size, 'md');
+  assert.equal(data.settings.pet.alwaysOnTop, false);
+  assert.equal(data.settings.workHours[0].future, 'rule');
+  assert.equal(data.settings.workHours[0].start, '09:00');
+  assert.equal(data.customCharacters[0].future, 'cat');
+  assert.equal(data.dailyGoalOverrides[water].future, 42);
+  assert.deepEqual(data.eventLogs, base.eventLogs);
+  const updated = data.events[0];
+  assert.equal(updated.visual.characterId, 'cat');
+  assert.equal(updated.name, '补水');
+  for (const item of [updated, updated.visual, updated.schedule, updated.completion, updated.presentation]) {
+    assert.equal(item.future, 'keep');
+  }
+  const newSchedule = { ...daily, weekdays: [1] };
+  s.call('event:update', water, { schedule: newSchedule });
+  assert.deepEqual(s.disk().events[0].schedule, newSchedule);
+  assert.equal(s.files.size, 1);
 });
 
 test('达标默认今日停止：Toast 原地停留、+1/+2 仅今日生效、次日自动恢复', () => {
@@ -1185,4 +1348,174 @@ test('daily 固定时段达标后今日剩余时段不再触发，删除日志/�
   s.call('event:update', water, { completion: { ...ev.completion, dailyGoal: 8 } });
   assert.equal(s.state().eventRuntime[water].effectiveDailyGoal, 8);
   assert.deepEqual(s.disk().dailyGoalOverrides, {});
+});
+
+// v1.3.0 Desktop Pet (#pet) tests
+test('v2 升级到 v3 自动备份、补齐默认轻桌宠配置并清理超额旧备份', () => {
+  const seed = JSON.stringify(legacyData());
+  const files = new Map();
+  const mtimes = new Map();
+  const dir = path.dirname(session().filename);
+  for (let i = 1; i <= 6; i++) {
+    const bakPath = path.join(dir, `sip-and-rest-data.json.v1-old-${i}.bak`);
+    files.set(bakPath, `old-${i}`);
+    mtimes.set(bakPath, i * 1000);
+  }
+  const s = session({ seed, files, mtimes });
+  assert.equal(s.disk().schemaVersion, 3);
+  assert.deepEqual(s.disk().settings.pet, {
+    enabled: false,
+    characterId: 'follow-focus',
+    size: 'md',
+    alwaysOnTop: true,
+    position: null,
+  });
+  const backups = [...s.files.keys()].filter(k => k.endsWith('.bak'));
+  assert.equal(backups.length, 5);
+  assert.ok(backups.some(k => k.includes('.v2-') && s.files.get(k) === seed));
+});
+
+test('轻桌宠窗口生命周期：默认不创建，托盘开启后显示，全屏遮罩期间自动隐藏并恢复，关闭彻底销毁', () => {
+  const s = session();
+  assert.equal(s.pet(), null);
+
+  // Toggle on via tray menu
+  s.choose('显示轻桌宠');
+  assert.equal(s.state().settings.pet.enabled, true);
+  assert.ok(s.pet());
+  assert.equal(s.pet().isVisible(), true);
+  assert.equal(s.pet().alwaysOnTop, true);
+  assert.deepEqual(s.pet().ignoreMouse, { ignore: true, forward: true });
+
+  // Fullscreen overlay hides pet, then restores when overlay ends
+  s.configure(false);
+  s.call('event:start-timed', rest);
+  assert.equal(s.state().overlay.active, true);
+  assert.equal(s.pet().isVisible(), false);
+  s.act(s.state().overlay, 'dismiss');
+  assert.equal(s.state().overlay.active, false);
+  assert.equal(s.pet().isVisible(), true);
+
+  // Toggle off destroys window completely
+  s.choose('显示轻桌宠');
+  assert.equal(s.state().settings.pet.enabled, false);
+  assert.equal(s.view.petDestroys, 1);
+  assert.equal(s.pet().isDestroyed(), true);
+});
+
+test('轻桌宠拖拽吸附、跨重启记位置、切换尺寸重定位、拔屏回退主屏与重置位置', () => {
+  const s = session();
+  s.call('settings:update', { pet: { ...s.state().settings.pet, enabled: true } });
+  const petWin = s.pet();
+  assert.ok(petWin);
+  // Default position at primary bottom-right (1920 - 236 - 20 = 1664, 1040 - 250 - 16 = 774)
+  assert.deepEqual(petWin.getBounds(), { x: 1664, y: 774, width: 236, height: 250 });
+
+  // Pointer hit toggles mouse ignore off/on
+  s.petSend('pet:set-ignore-mouse', false);
+  assert.equal(petWin.ignoreMouse.ignore, false);
+  s.petSend('pet:set-ignore-mouse', true);
+  assert.deepEqual(petWin.ignoreMouse, { ignore: true, forward: true });
+
+  // Drag near top-left edge -> snaps to (8, 8) and persists
+  s.view.cursorPoint = { x: 1700, y: 800 };
+  s.petSend('pet:drag-start');
+  s.view.cursorPoint = { x: 50, y: 40 }; // moves window to (14, 14) -> within 24px snap threshold
+  s.petSend('pet:drag-move');
+  s.petCall('pet:drag-end');
+  assert.deepEqual(s.disk().settings.pet.position, { x: 8, y: 8, displayId: 1 });
+  assert.equal(petWin.getBounds().x, 8);
+  assert.equal(petWin.getBounds().y, 8);
+
+  // Switch size to lg -> bottom-center reanchor & clamp inside workArea
+  s.call('settings:update', { pet: { ...s.state().settings.pet, size: 'lg' } });
+  assert.equal(petWin.getBounds().width, 272);
+  assert.equal(petWin.getBounds().height, 292);
+  assert.equal(petWin.getBounds().x, 0);
+  assert.equal(petWin.getBounds().y, 0);
+
+  // Restart preserves pet enabled & position
+  const restarted = session({ files: s.files });
+  assert.equal(restarted.state().settings.pet.enabled, true);
+  assert.equal(restarted.state().settings.pet.size, 'lg');
+  assert.ok(restarted.pet());
+  assert.equal(restarted.pet().isVisible(), true);
+
+  // Reset position returns to primary bottom-right
+  restarted.call('pet:reset-position');
+  assert.equal(restarted.disk().settings.pet.position, null);
+  assert.equal(restarted.pet().getBounds().x, 1920 - 272 - 20);
+  assert.equal(restarted.pet().getBounds().y, 1040 - 292 - 16);
+});
+
+test('轻桌宠快捷打卡触发达标提示、快捷休息启动遮罩、右键原生菜单可操作', () => {
+  const s = session();
+  const ev = s.state().events.find(e => e.id === water);
+  s.call('event:update', water, { completion: { ...ev.completion, dailyGoal: 1 } });
+  s.call('settings:update', { pet: { ...s.state().settings.pet, enabled: true } });
+
+  // Quick check-in from #pet hits daily goal -> shows goalReached toast
+  s.petCall('event:check-in', water);
+  assert.equal(s.state().eventLogs.filter(l => l.eventId === water).length, 1);
+  assert.equal(s.state().activeToast?.goalReached, true);
+  s.act(s.state().activeToast, 'dismiss');
+
+  // Quick timed start from #pet opens overlay
+  s.petCall('event:start-timed', rest);
+  assert.equal(s.state().overlay.active, true);
+  assert.equal(s.state().overlay.eventId, rest);
+  s.act(s.state().overlay, 'dismiss');
+
+  // Context menu pops up and allows toggling alwaysOnTop & hiding pet
+  s.petCall('pet:context-menu');
+  assert.equal(s.view.contextMenuPopups, 1);
+  const topItem = s.view.lastPopupMenu.find(i => i.label === '窗口置顶');
+  assert.ok(topItem);
+  topItem.click();
+  assert.equal(s.state().settings.pet.alwaysOnTop, false);
+  assert.equal(s.pet().alwaysOnTop, false);
+});
+
+test('轻桌宠防 Toast 重叠与倒计时 IPC 边沿节流', () => {
+  const s = session({ hidden: true });
+  s.call('settings:update', { pet: { ...s.state().settings.pet, enabled: true } });
+  // Pet sits at bottom-right (1664, 774, 236x250), overlapping default toast (1472, 760, 430x264)
+  s.call('test:event-toast', water);
+  // Toast must shift above the pet (774 - 264 - 12 = 498)
+  assert.equal(s.view.bounds.y, 498);
+  s.act(s.state().activeToast, 'dismiss');
+  s.advance(2);
+
+  // Regular countdown ticks do NOT spam #pet with IPC messages
+  const petMsgsBefore = s.view.petMessages;
+  s.advance(120);
+  assert.equal(s.view.petMessages, petMsgsBefore);
+
+  // Entering 30s urgent window triggers an edge update to #pet
+  s.call('event:update', water, { schedule: { type: 'interval', intervalMin: 5 } });
+  const afterUpdateMsgs = s.view.petMessages;
+  s.advance(269); // 31s remaining -> still no countdown IPC to #pet
+  assert.equal(s.view.petMessages, afterUpdateMsgs);
+  s.advance(1); // 30s remaining -> enters urgent window -> sends 1 update to #pet
+  assert.equal(s.view.petMessages, afterUpdateMsgs + 1);
+});
+
+test('删除自定义角色时，引用该角色的轻桌宠自动回退为 follow-focus', () => {
+  const s = session();
+  const validPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+  s.files.set('/test/pet-cat.png', validPng);
+  const imported = s.call('character:import', {
+    zhName: '小橘',
+    bg: '#F4A261',
+    includeInAuto: true,
+    poseFiles: { idle: '/test/pet-cat.png' },
+  });
+  assert.equal(imported.ok, true);
+  const customId = imported.state.customCharacters[0].id;
+  s.call('settings:update', { pet: { ...s.state().settings.pet, enabled: true, characterId: customId } });
+  assert.equal(s.state().settings.pet.characterId, customId);
+
+  const deleted = s.call('character:delete', customId, true);
+  assert.equal(deleted.ok, true);
+  assert.equal(s.state().settings.pet.characterId, 'follow-focus');
 });
