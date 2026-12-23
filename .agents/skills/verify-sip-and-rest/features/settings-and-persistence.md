@@ -1,17 +1,18 @@
 # Settings, Persistence & Migrations
 
-Settings (`设置`) manages smart-reminder rules (`智能提醒`), work/lunch hours (`工作与午休时段`), local custom character imports (`自定义角色工坊（本机导入）`), desktop integration toggles (`开机自动启动`, `关闭窗口最小化到系统托盘`), JSON backup export, two-step history clearing, unpackaged/packaged auto-update checks, shortcut navigation to `提醒事件`, and underlies `LocalStore` persistence (`schemaVersion: 3`) including automatic migration and backup from legacy v1 and v2 data files.
+Settings (`设置`) manages smart-reminder rules (`智能提醒`), work/lunch hours (`工作与午休时段`), desktop pet mode (`轻桌宠常驻模式`), local custom character imports (`自定义角色工坊（本机导入）`), desktop integration toggles (`开机自动启动`, `关闭窗口最小化到系统托盘`), JSON backup export, two-step history clearing, unpackaged/packaged auto-update checks, shortcut navigation to `提醒事件`, and underlies `LocalStore` persistence (`schemaVersion: 3`) including automatic migration with capped backups (5 files) and fail-closed startup protection on corrupted or unrecognized future versions.
 
 ## Sub-features
 
-- `settings-smart-reminders` configures `离开电脑后重新计算休息时间` (idle break reset for `builtin-break`), `弹窗和预告位置` (`primary` / `cursor` / `display`), `跟随 Windows 系统勿扰` (lazy PowerShell WNF polling), and `全屏遮罩覆盖范围` (`仅主屏` / `覆盖所有屏幕`).
+- `settings-smart-reminders` configures `离开电脑后重新计算休息时间` (plus conditional `1–60` min idle threshold when enabled), `弹窗和预告位置` (`primary` / `cursor` / `display`, plus conditional `目标屏幕` selector when `display`), `跟随 Windows 系统勿扰` (lazy PowerShell WNF polling), and `全屏遮罩覆盖范围` (`仅主屏` / `覆盖所有屏幕`).
 - `settings-work-hours` toggles `启用时段限制`, applies the preset `工作日 09:00–12:00 / 13:30–18:00`, and manages up to 12 weekday/time rules that freeze interval reminders outside configured hours.
-- `settings-custom-characters` opens `导入新角色` (`导入自定义角色` modal), manages `参与自动轮换`, and deletes custom characters (falling back referencing events to `auto`).
+- `settings-desktop-pet` configures `开启轻桌宠`, `桌宠角色`, `桌宠尺寸` (`小`/`中`/`大`), `窗口置顶显示`, and `重置位置` (see [Desktop Pet Companion Mode](./desktop-pet.md) for full `#pet` driving).
+- `settings-custom-characters` opens `导入新角色` (`导入自定义角色` modal), manages `参与自动轮换`, and deletes custom characters (falling back referencing events to `auto` and resetting `settings.pet.characterId` to `follow-focus` if matched).
 - `settings-shortcut-events` jumps from `设置` to `提醒事件` via `前往提醒事件工坊`.
 - `settings-minimize-to-tray` toggles `关闭窗口最小化到系统托盘` and persists `settings.minimizeToTray` to `sip-and-rest-data.json`.
-- `settings-clear-logs` clears all check-in and timed logs only after clicking `清空历史打卡记录` twice (`再次点击确认清空全部打卡记录`).
+- `settings-clear-logs` clears all check-in/timed logs (`eventLogs`) and same-day `dailyGoalOverrides` only after clicking `清空历史打卡记录` twice (`再次点击确认清空全部打卡记录`).
 - `settings-update-check-dev` reports the local-dev update status message when `检查更新` is clicked in an unpackaged run.
-- `persistence-migrations` migrates seeded v1 or v2 `sip-and-rest-data.json` into `schemaVersion: 3` on launch while writing `sip-and-rest-data.json.v<version>-<timestamp>-<uuid>.bak` and preserving historical logs.
+- `persistence-migrations` migrates seeded v1 or v2 `sip-and-rest-data.json` into `schemaVersion: 3` on launch while writing `sip-and-rest-data.json.v<version>-<timestamp>-<uuid>.bak` (pruning older backups to retain at most 5), preserving historical logs, and refusing to overwrite corrupted or unrecognized higher-version files (`无法安全打开提醒数据`).
 
 ## How to get to it (user POV)
 
@@ -19,7 +20,7 @@ Settings (`设置`) manages smart-reminder rules (`智能提醒`), work/lunch ho
 - Adjust `智能提醒` checkboxes/selects or `工作与午休时段` rules/preset.
 - Click `导入新角色` to open the custom character import modal (pose image pickers invoke native `dialog.showOpenDialog` — outside CDP).
 - Toggle `关闭窗口最小化到系统托盘` or `开机自动启动`.
-- Click `清空历史打卡记录` twice within 4 seconds to wipe all logs.
+- Click `清空历史打卡记录` twice within 4 seconds to wipe all logs and `dailyGoalOverrides`.
 - Click `检查更新` to trigger an update check.
 - Click `导出 JSON 备份` to open the Windows Save dialog (native OS dialog — outside CDP).
 
@@ -56,7 +57,7 @@ Preconditions:
   - `node $CTL click --session $SESSION --role button --name "再次点击确认清空全部打卡记录"`
   - `node $CTL wait --session $SESSION --text "清空历史打卡记录"`
   - `node $CTL inspect-state --session $SESSION --out "$EVIDENCE\settings\02-after-clear.state.json"`
-  Both `liveState.eventLogs` and `diskData.eventLogs` are empty (`[]`).
+  Both `liveState.eventLogs` and `diskData.eventLogs` are empty (`[]`), and `diskData.dailyGoalOverrides` is `{}`.
 - **Capture settings proof.** Run `node $CTL snapshot --session $SESSION --out "$EVIDENCE\settings\03-settings.aria.txt"` and `node $CTL screenshot --session $SESSION --out "$EVIDENCE\settings\03-settings.png"`.
 - **Shortcut to Events Workshop.** Click `前往提醒事件工坊` (`node $CTL click --session $SESSION --role button --name "前往提醒事件工坊"`) and `node $CTL wait --session $SESSION --text "提醒事件工坊"`.
 - **Verify v1/v2-to-v3 migration (separate seeded launch).** Create a temporary legacy v1 JSON seed file containing `settings` (`waterIntervalMin: 30`, `dailyWaterGoalCups: 10`), `waterLogs` (1 item), and `breakLogs` (1 item), then launch with `--seed <v1-seed.json>`:

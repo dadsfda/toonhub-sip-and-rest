@@ -1,22 +1,23 @@
 ---
 name: verify-sip-and-rest
-description: "Verify TOONHUB Sip & Rest (Windows Electron desktop app with #main, #toast, and #overlay windows plus local JSON persistence) by launching an isolated instance, driving real UI interactions over CDP, and capturing durable proof artifacts. Reach for this skill whenever you change Electron main/preload/store code, shared event/schedule logic, or React UI views and need behavioral proof."
+description: "Verify TOONHUB Sip & Rest (Windows Electron desktop app with #main, #toast, #overlay, and #pet windows plus local JSON persistence) by launching an isolated instance, driving real UI interactions over CDP, and capturing durable proof artifacts. Reach for this skill whenever you change Electron main/preload/store code, shared event/schedule logic, or React UI views and need behavioral proof."
 ---
 
 # Verify TOONHUB Sip & Rest
 
-Drive the real production-built Windows Electron desktop app (`TOONHUB Sip & Rest`) through its actual user interface (`#main`, `#toast`, `#overlay` BrowserWindows) and verify on-disk persistence (`sip-and-rest-data.json`) in an isolated session that never collides with a user's running tray instance.
+Drive the real production-built Windows Electron desktop app (`TOONHUB Sip & Rest`) through its actual user interface (`#main`, `#toast`, `#overlay`, `#pet` BrowserWindows) and verify on-disk persistence (`sip-and-rest-data.json`) in an isolated session that never collides with a user's running tray instance.
 
 Read the maintained feature map in [`features/README.md`](./features/README.md) before driving a feature.
 
 ## Surface & Isolation
 
-- **Primary surface:** Windows Electron 33 desktop application (`dist-electron/main.cjs`, `dist-electron/preload.cjs`, `dist/index.html`) serving three hash-routed windows:
+- **Primary surface:** Windows Electron 33 desktop application (`dist-electron/main.cjs`, `dist-electron/preload.cjs`, `dist/index.html`) serving hash-routed windows:
   - `#main` — main companion window (`今日陪伴`, `提醒事件`, `健康看板`, `设置`)
-  - `#toast` — frameless always-on-top bottom-right popup window
+  - `#toast` — frameless always-on-top reminder/pre-alert/goal-reached popup window
   - `#overlay` — fullscreen rest/focus overlay window (supports strict non-skippable mode; secondary monitors load read-only `#overlay-mirror` when `overlayScope` is `all`)
-- **Secondary surfaces:** Windows system tray menu (`Tray`), `sip-asset://character/...` custom character images, and local JSON persistence (`sip-and-rest-data.json`, `schemaVersion: 3`).
-- **Side-by-side isolation:** `electron/main.ts` calls `app.requestSingleInstanceLock()`, which locks on Chromium's `userData` directory. Passing `--user-data-dir=<disposable-dir>` and a dedicated `--remote-debugging-port=<port>` gives each verification run its own single-instance lock and its own `sip-and-rest-data.json`. It will **never** touch `%APPDATA%\toonhub-sip-and-rest\sip-and-rest-data.json` or an already-running user instance.
+  - `#pet` — frameless transparent click-through desktop pet companion window (created on demand when `settings.pet.enabled` is true, hidden during `#overlay`, destroyed when disabled)
+- **Secondary surfaces:** Windows system tray menu (`Tray`), `#pet` native right-click menu (`Menu.popup`), `sip-asset://character/...` custom character images, and local JSON persistence (`sip-and-rest-data.json`, `schemaVersion: 3`).
+- **Side-by-side isolation:** `electron/main.ts` calls `app.requestSingleInstanceLock()`, which locks on Chromium's `userData` directory (unpackaged runs without `--user-data-dir` default to `%APPDATA%\toonhub-sip-and-rest-dev`, while packaged runs use `%APPDATA%\toonhub-sip-and-rest`). Passing `--user-data-dir=<disposable-dir>` and a dedicated `--remote-debugging-port=<port>` gives each verification run its own single-instance lock and its own `sip-and-rest-data.json`. It will **never** touch either `%APPDATA%` profile or an already-running user instance.
 - **Refuse double-driving:** Never attach to an Electron process that was not started by your current verification run's `launch` command.
 
 ## Launch
@@ -76,10 +77,11 @@ Common real handles from this repo:
   - Fill modal fields by `<label>`: `fill --session $SESSION --label "事件名称" --value "午后伸展"`
   - Save modal: `click --session $SESSION --role button --name "创建提醒事件"` (or `"保存更改"` when editing)
   - Card-scoped actions: `click --session $SESSION --within "喝水提醒" --text "预览"`, `--text "编辑"`, `--title "恢复内置事件默认设置"`, or `--title "删除自定义事件"` (two-click confirm)
-- **Toast (`#toast`) & Overlay (`#overlay`) windows:**
-  - Wait for secondary window: `wait --session $SESSION --window toast` or `--window overlay`
-  - Act inside `#toast`: `click --session $SESSION --target toast --role button --name "喝了一杯 +1"` or `--title "忽略本次提醒"` or `--text "5分钟后"`
+- **Toast (`#toast`), Overlay (`#overlay`) & Desktop Pet (`#pet`) windows:**
+  - Wait for secondary window: `wait --session $SESSION --window toast`, `--window overlay`, `--window pet`, or `--window-gone pet`
+  - Act inside `#toast`: `click --session $SESSION --target toast --role button --name "喝了一杯 +1"`, `--role button --name "+1 杯"`, `--role button --name "今日停止"`, `--title "忽略本次提醒"`, or `--text "5分钟后"`
   - Act inside `#overlay`: `click --session $SESSION --target overlay --role button --name "跳过本次"` or `--text "推迟 5 分钟"`
+  - Act inside `#pet`: `click --session $SESSION --target pet --role button --name "轻桌宠"` (triggers click bubble + 220 ms hover capsule), `--title "喝水提醒"` (quick check-in), or `--title "护眼休息"` (quick timed overlay)
 - **Read-only state & disk inspection:**
   - `inspect-state --session $SESSION --out "$EVIDENCE\state.json"`
 
@@ -91,7 +93,7 @@ Common real handles from this repo:
   2. **Capture action AND resulting state:** Save a before/after snapshot (`snapshot --out ...`) or state dump alongside PNG screenshots (`screenshot --out ...`) of each involved window (`#main`, `#toast`, `#overlay`).
   3. **Verify persistence side effects:** After any mutation (check-in, event create/edit/delete, settings change, v1 migration), run `inspect-state --out ...` and verify the change was written to `sip-and-rest-data.json` on disk — not only updated in React memory.
   4. **Honest boundaries:**
-     - Native OS file dialogs (`导出 JSON 备份` → `dialog.showSaveDialog`, custom character pose import → `dialog.showOpenDialog`) and Windows system tray context menu clicks cannot be driven via CDP; report them as unverified by CDP rather than claiming coverage via another path.
+     - Native OS file dialogs (`导出 JSON 备份` → `dialog.showSaveDialog`, custom character pose import → `dialog.showOpenDialog`), Windows system tray context menu clicks, `#pet` native right-click menu (`Menu.popup`), and OS-cursor-driven `#pet` drag repositioning (`screen.getCursorScreenPoint()`) cannot be driven via CDP; report them as unverified by CDP rather than claiming coverage via another path.
      - Unpackaged local runs always have `app.isPackaged === false`, so `检查更新` deterministically returns the local-dev info message without hitting GitHub Releases. Verify that exact message, and do not claim live GitHub auto-update installation was tested.
      - `开机自动启动` writes a Windows Registry Run entry (`app.setLoginItemSettings`). Avoid leaving it enabled; if exercised, toggle it back OFF before cleanup.
      - `跟随 Windows 系统勿扰` spawns a persistent hidden `powershell.exe` worker polling Windows Focus Assist every 20 s while enabled; toggle it back OFF before cleanup.
@@ -117,12 +119,12 @@ All driving is performed by [`scripts/sip-ctl.mjs`](./scripts/sip-ctl.mjs) (zero
 | :--- | :--- | :--- |
 | `launch` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs launch [--run-id <id>] [--port <n>] [--seed <json>] [--session <file>]` | Start isolated Electron instance, wait for usable UI + `sipApi`, emit session JSON |
 | `doctor` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs doctor --session <file>` | Read-only check: PID, isolated userData, repo build match, staleBuild, `sipApi`, targets |
-| `targets` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs targets --session <file>` | List currently open Electron windows (`main`, `toast`, `overlay`) |
-| `snapshot` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs snapshot --session <file> [--target main\|toast\|overlay] [--out <file>]` | Capture CDP accessibility tree + visible text |
-| `screenshot` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs screenshot --session <file> [--target main\|toast\|overlay] --out <file>` | Capture PNG screenshot of the target window |
+| `targets` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs targets --session <file>` | List currently open Electron windows (`main`, `toast`, `overlay`, `pet`) |
+| `snapshot` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs snapshot --session <file> [--target main\|toast\|overlay\|pet] [--out <file>]` | Capture CDP accessibility tree + visible text |
+| `screenshot` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs screenshot --session <file> [--target main\|toast\|overlay\|pet] --out <file>` | Capture PNG screenshot of the target window |
 | `click` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs click --session <file> [--target ...] (--text \| --title \| --role + --name \| --selector) [--within <text>] [--exact] [--index <n>]` | Click a visible element with real CDP mouse events (handles `sr-only` switches via `<label>`) |
 | `fill` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs fill --session <file> [--target ...] (--label \| --placeholder \| --selector) --value <str> [--index <n>]` | Set input/textarea/select value (matches option value or label for `<select>`) and fire React `input`/`change` events |
 | `press` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs press --session <file> [--target ...] --key <KeyName>` | Dispatch keyboard event (`Enter`, `Escape`, `Tab`, `Space`) |
-| `wait` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs wait --session <file> [--target ...] (--text <str> \| --gone <str> \| --window toast\|overlay) [--timeout <ms>]` | Poll cleanly for text/window readiness without fixed sleeps |
+| `wait` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs wait --session <file> [--target ...] (--text <str> \| --gone <str> \| --window toast\|overlay\|pet \| --window-gone pet) [--timeout <ms>]` | Poll cleanly for text/window readiness or close without fixed sleeps |
 | `inspect-state` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs inspect-state --session <file> [--out <file>]` | Read-only dump of live `RuntimeState` and on-disk `sip-and-rest-data.json` (+ `migrationBackups` / `migrationBackupExists` / `v1BackupExists`) |
 | `cleanup` | `node .agents/skills/verify-sip-and-rest/scripts/sip-ctl.mjs cleanup --session <file>` | Terminate only spawned PID tree, delete scratch profile, keep evidence intact |

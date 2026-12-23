@@ -8,7 +8,7 @@ Health Data Dashboard (`健康看板`) visualizes check-in and timed-event activ
 - `dashboard-range-toggle` switches between `近 7 天（周）` and `近 30 天（月）` and updates KPI/chart labels accordingly.
 - `dashboard-event-filter` filters KPIs, chart mode (check-in bar vs completed/skipped stacked bar), and timeline to a single event via top filter pills (disabled events append `(停用)`) or `今日各事件完成进度` breakdown items.
 - `dashboard-achievements` renders `里程碑徽章` (`已解锁 X / 5（随记录实时更新）`) computed globally across all `eventLogs`: `迈出第一步` (1), `补水小能手` (10), `水润百杯` (100), `护眼守卫` (10), and `坚持一周` (7).
-- `dashboard-delete-log` deletes an individual record from the timeline and updates UI counts, milestone unlock status, and on-disk `sip-and-rest-data.json`.
+- `dashboard-delete-log` deletes an individual record from the timeline and updates UI counts, milestone unlock status, `dailyGoalOverrides` reconciliation (clearing `stopped` and restarting interval timer if a stopped-today event drops below `effectiveDailyGoal`), and on-disk `sip-and-rest-data.json`.
 - `dashboard-empty-state` displays the empty prompt when there are no logs for the selected scope.
 
 ## How to get to it (user POV)
@@ -42,4 +42,5 @@ Preconditions:
 - Deleting a single timeline row takes effect immediately without a two-step confirmation (unlike custom event deletion and `清空历史打卡记录`).
 - `里程碑徽章` ignores both `selectedEventId` and `rangeDays` (always computed from all `eventLogs`, so deleting the last log rolls `已解锁 1 / 5（随记录实时更新）` back to `0 / 5`).
 - The timeline is hard-capped at the latest `80` records and is not filtered by `rangeDays` (`7`/`30`).
-- `今日目标达标` only counts enabled events with `dailyGoal > 0`, while `最佳连续达标` iterates all events including disabled ones; single-event `近 {rangeDays} 天日均完成` divides by full `rangeDays` (not active days).
+- `今日各事件完成进度` (appending `(+N)`) and single-event `今日打卡状态` (appending `（含临时+N）` when not yet met) use `effectiveDailyGoal` (`dailyGoalOverrides`), whereas overview `今日目标达标` (enabled events with `dailyGoal > 0`), `最佳连续达标` (all events including disabled), `近 {rangeDays} 天达标天数`, and the single-event chart dashed `ReferenceLine` still compare against base `completion.dailyGoal`. Single-event `近 {rangeDays} 天日均完成` divides by full `rangeDays` (not active days).
+- Deleting a today log from the timeline immediately reconciles `dailyGoalOverrides`: if the event was `stopped: true` (`goalStoppedToday`) and count drops below `effectiveDailyGoal`, `stopped` is cleared (removing the override if `extraGoal === 0`), any active `goalReached` toast for that event is closed, and its interval timer restarts. `DashboardView` itself does not render a `goalStoppedToday` badge.

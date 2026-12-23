@@ -32,25 +32,25 @@ Commands:
                 [--run-id <id>] [--port <n>] [--seed <json>] [--session <file>]
   doctor        Read-only health check for a running verification session
                 --session <file>
-  targets       List open renderer windows (main, toast, overlay)
+  targets       List open renderer windows (main, toast, overlay, pet)
                 --session <file>
   snapshot      Capture accessibility tree + visible text summary
-                --session <file> [--target main|toast|overlay] [--out <file>]
+                --session <file> [--target main|toast|overlay|pet] [--out <file>]
   screenshot    Capture PNG screenshot of a window via CDP
-                --session <file> [--target main|toast|overlay] --out <file>
+                --session <file> [--target main|toast|overlay|pet] --out <file>
   click         Click a visible element using real CDP mouse events
-                --session <file> [--target main|toast|overlay]
+                --session <file> [--target main|toast|overlay|pet]
                 (--text <str> | --title <str> | --role <role> --name <str> | --selector <css>)
                 [--within <text>] [--exact] [--index <n>]
-  fill          Fill an input/textarea using React-compatible input events
-                --session <file> [--target main|toast|overlay]
+  fill          Fill an input/textarea/select using React-compatible input events
+                --session <file> [--target main|toast|overlay|pet]
                 (--label <str> | --placeholder <str> | --selector <css>)
                 --value <str> [--index <n>]
   press         Send a keyboard key press via CDP
-                --session <file> [--target main|toast|overlay] --key <KeyName>
-  wait          Wait for text to appear/disappear or a window to open
-                --session <file> [--target main|toast|overlay]
-                (--text <str> | --gone <str> | --window toast|overlay) [--timeout <ms>]
+                --session <file> [--target main|toast|overlay|pet] --key <KeyName>
+  wait          Wait for text to appear/disappear or a window to open/close
+                --session <file> [--target main|toast|overlay|pet]
+                (--text <str> | --gone <str> | --window toast|overlay|pet | --window-gone pet) [--timeout <ms>]
   inspect-state Read-only dump of live RuntimeState + on-disk sip-and-rest-data.json
                 --session <file> [--out <file>]
   cleanup       Kill ONLY the spawned PID tree and delete scratch userDataDir (keeps evidence)
@@ -472,6 +472,8 @@ async function cmdDoctor(args) {
           pendingToastCount: s.pendingToastCount,
           overlayActive: s.overlay.active,
           overlayEventId: s.overlay.eventId,
+          petEnabled: Boolean(s.settings?.pet?.enabled),
+          petSize: s.settings?.pet?.size ?? 'md',
           version: s.update.currentVersion
         };
       })()`);
@@ -937,21 +939,33 @@ async function cmdWait(args) {
   const timeoutMs = args.timeout ? Number(args.timeout) : 10_000;
   const deadline = Date.now() + timeoutMs;
 
-  if (!args.text && !args.gone && !args.window) {
-    fail('wait requires one of: --text <str>, --gone <str>, or --window <toast|overlay>.');
+  if (!args.text && !args.gone && !args.window && !args['window-gone']) {
+    fail('wait requires one of: --text <str>, --gone <str>, --window <toast|overlay|pet>, or --window-gone <name>.');
   }
 
   while (Date.now() < deadline) {
     try {
-      if (args.window) {
+      if (args['window-gone']) {
+        const wanted = String(args['window-gone']);
+        const targets = await listCdpTargets(session.port);
+        if (!targets.some((t) => t.name === wanted)) {
+          ok({ waitedFor: `window-gone:#${wanted}`, gone: true });
+          return;
+        }
+      } else if (args.window) {
         const targets = await listCdpTargets(session.port);
         const found = targets.find((t) => t.name === String(args.window));
         if (found) {
-          const textLen = await withTarget(session.port, found.name, async (client) => {
-            return client.evalJson(`(document.body?.innerText || '').trim().length`);
+          const probe = await withTarget(session.port, found.name, async (client) => {
+            return client.evalJson(`(() => {
+              const textLen = (document.body?.innerText || '').trim().length;
+              const petMounted = Boolean(document.querySelector('[data-pet-hit="true"] img'));
+              return { textLen, petMounted };
+            })()`);
           });
-          if (textLen > 0) {
-            ok({ waitedFor: `window:#${found.name}`, ready: true, textLen });
+          const ready = found.name === 'pet' ? Boolean(probe?.petMounted) : Number(probe?.textLen || 0) > 0;
+          if (ready) {
+            ok({ waitedFor: `window:#${found.name}`, ready: true, textLen: probe?.textLen ?? 0 });
             return;
           }
         }
