@@ -1,6 +1,6 @@
 {
   "name": "toonhub-sip-and-rest",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "author": "dadsfda",
   "description": "TOONHUB 3D Companion Water & Break Reminder Desktop App",
   "main": "dist-electron/main.cjs",
