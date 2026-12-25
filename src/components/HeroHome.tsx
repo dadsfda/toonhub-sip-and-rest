@@ -33,6 +33,7 @@ interface HeroHomeProps {
 export const HeroHome: React.FC<HeroHomeProps> = ({ state, hero, onOpenEvents }) => {
   const stageRef = useRef<HTMLDivElement>(null);
   const [popKey, setPopKey] = useState(0);
+  const [isHoveringHero, setIsHoveringHero] = useState(false);
   const [exitingCharId, setExitingCharId] = useState<CharacterId | null>(null);
   const [hasSwitched, setHasSwitched] = useState(false);
   const prevCharIdRef = useRef<CharacterId>(hero.character.id);
@@ -42,6 +43,7 @@ export const HeroHome: React.FC<HeroHomeProps> = ({ state, hero, onOpenEvents })
     if (prevCharIdRef.current !== hero.character.id) {
       setExitingCharId(prevCharIdRef.current);
       setHasSwitched(true);
+      setIsHoveringHero(false);
       prevCharIdRef.current = hero.character.id;
 
       if (exitTimerRef.current) {
@@ -108,6 +110,8 @@ export const HeroHome: React.FC<HeroHomeProps> = ({ state, hero, onOpenEvents })
       window.sipApi.updateSettings({ focusedEventId: eventId });
     }
   };
+
+  const displayPose = hero.pose === 'idle' && isHoveringHero ? 'waving' : hero.pose;
 
   return (
     <div
@@ -209,11 +213,13 @@ export const HeroHome: React.FC<HeroHomeProps> = ({ state, hero, onOpenEvents })
           <div
             key={`enter-${hero.character.id}`}
             className={hasSwitched ? 'toon-enter-from-right' : ''}
+            onPointerEnter={() => setIsHoveringHero(true)}
+            onPointerLeave={() => setIsHoveringHero(false)}
           >
             <div key={popKey} className={hero.isCelebrating ? 'toon-celebrate' : 'toon-float'}>
               <PoseImage
                 character={hero.character}
-                pose={hero.pose}
+                pose={displayPose}
                 alt={hero.character.name}
                 className="h-[285px] md:h-[315px] w-auto object-contain drop-shadow-[0_26px_38px_rgba(0,0,0,0.32)]"
               />
