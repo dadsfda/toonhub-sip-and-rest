@@ -355,12 +355,6 @@ export const PetView: React.FC<PetViewProps> = ({ state }) => {
           className={`pointer-events-none select-none object-contain object-bottom drop-shadow-[0_10px_14px_rgba(15,23,42,0.34)] transition-transform duration-200 ${figureAnimClass}`}
           style={{ height: spec.figureHeight, width: '100%' }}
         />
-
-        {/* Soft grounding shadow */}
-        <div
-          className="pointer-events-none -mt-1.5 h-2.5 rounded-full bg-slate-950/25 blur-[3px] transition-all duration-200"
-          style={{ width: dragging ? '42%' : '56%', opacity: dragging ? 0.45 : 0.85 }}
-        />
       </div>
 
       {/* Bottom hover quick-action pill */}
